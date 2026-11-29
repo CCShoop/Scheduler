@@ -474,6 +474,12 @@ class TestTimeout:
         assert run(event.update_timeout()) is True
         assert event not in env.sched.client.events
         assert env.text_channel.sent[-1]["embed"].title == "Event Cancelled"
+        assert f"Scheduling for **{event}** has expired" in env.text_channel.sent[-1]["embed"].fields[0].value
+
+    def test_scheduling_embed_says_when_it_expires(self, env):
+        event = env.make_event([env.make_participant("a")])
+        expires = [field.value for field in event.get_general_embed().fields if field.name == "Expires"]
+        assert expires == [f"<t:{int(event.timeout_at.timestamp())}:R>"]
 
     def test_timed_out_event_gets_schedule_again_buttons(self, env):
         event = env.make_event([env.make_participant("a")])
@@ -1926,3 +1932,47 @@ class TestSavingBeforeLoading:
         monkeypatch.setattr(sched.client, "events_loaded", True)
         self.signal(sched, monkeypatch)
         assert read_json(saved_file)["events"] == []
+
+
+class TestGeneralEmbedStartTime:
+    # The start time is the description, not a field, so its relative timestamp keeps updating while Discord is out of focus
+    def start_in(self, env, event, minutes):
+        event.start_times[0] = env.sched.now() + timedelta(minutes=minutes)
+        return int(event.start_times[0].timestamp())
+
+    def field_names(self, embed):
+        return [field.name for field in embed.fields]
+
+    def test_upcoming_event_says_when_it_starts(self, env):
+        event, _ = make_created_event(env)
+        start_timestamp = self.start_in(env, event, 60)
+        embed = event.get_general_embed()
+        assert embed.description == f"Starts <t:{start_timestamp}:R>"
+        assert "Starts" not in self.field_names(embed)
+
+    def test_event_starting_within_a_minute_still_says_when_it_starts(self, env):
+        event, _ = make_created_event(env)
+        start_timestamp = self.start_in(env, event, 0.5)
+        embed = event.get_general_embed()
+        assert embed.description == f"Starts <t:{start_timestamp}:R>"
+
+    def test_missed_start_says_when_it_was(self, env):
+        event, _ = make_created_event(env)
+        start_timestamp = self.start_in(env, event, -30)
+        embed = event.get_general_embed()
+        assert embed.description == f"Scheduled start time was <t:{start_timestamp}:R>"
+        assert "Scheduled start time was" not in self.field_names(embed)
+
+    def test_started_event_says_when_it_started(self, env):
+        event, _ = make_created_event(env, started=True)
+        embed = event.get_general_embed()
+        start_timestamp = int(event.start_times[0].timestamp())
+        assert embed.description == f"Started <t:{start_timestamp}:R>"
+        started_fields = [field.value for field in embed.fields if field.name == "Start Time"]
+        assert started_fields == [f"<t:{start_timestamp}:F>"]
+
+    def test_ended_event_keeps_its_status(self, env):
+        event, _ = make_created_event(env, started=True)
+        embed = event.get_general_embed(end_time=env.sched.now())
+        assert embed.description == event.scheduling_status
+        assert "Ended" in self.field_names(embed)
