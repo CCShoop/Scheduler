@@ -1276,7 +1276,7 @@ class Event:
         # Event has timed out
         else:
             notif_msg = f"{self.get_names_string(subscribed_only=True, mention=True)}\n"
-            notif_msg += f"Scheduling for **{self}** has timed out and has been cancelled.\n"
+            notif_msg += f"Scheduling for **{self}** has expired and has been cancelled.\n"
             logger.info(f"[{self}] timed out and is being cancelled")
             await self.cancel(reason=notif_msg, canceller="Event Scheduler", schedule_again=True)
             cancelled = True
@@ -1946,27 +1946,21 @@ class Event:
                             value="",
                             inline=False)
         if not self.created:
-            embed.add_field(name="Times out",
+            embed.add_field(name="Expires",
                             value=print_time_until(self.timeout_at),
                             inline=False)
         else:
             if end_time is None and not self.started:
-                if self.mins_until_start > 0:
-                    embed.add_field(name="Starts",
-                                    value=print_time_until(self.start_times[0]),
-                                    inline=False)
-                elif self.mins_until_start == 0:
-                    embed.add_field(name="Starting soon",
-                                    value="",
-                                    inline=False)
+                # In the description so the relative timestamp keeps updating while Discord is out of focus
+                if self.mins_until_start >= 0:
+                    embed.description = f"Starts {print_time_until(self.start_times[0])}"
                 else:
-                    embed.add_field(name="Start time was",
-                                    value=print_time_until(self.start_times[0]),
-                                    inline=False)
+                    embed.description = f"Scheduled start time was {print_time_until(self.start_times[0])}"
             # Event is in progress
             elif end_time is None and self.started:
                 embed.timestamp = self.start_times[0]
-                embed.add_field(name="Started",
+                embed.description = f"Started {print_time_until(self.start_times[0])}"
+                embed.add_field(name="Start Time",
                                 value=f"{self.get_start_time_string()}",
                                 inline=False)
             # Event has ended
@@ -2733,8 +2727,8 @@ class Event:
             return False
         if now() < self.start_times[0] + self.scheduled_duration + MISSED_OCCURRENCE_GRACE:
             return False
-        reason = "It was never started."
-        logger.info(f"[{self}] Cancelling occurrence starting {self.start_times[0]}, it was never started")
+        reason = "The event was never started."
+        logger.info(f"[{self}] Cancelling occurrence starting {self.start_times[0]}, the event was never started")
         if self.on_last_occurrence:
             await self.cancel(reason=reason, canceller="Event Scheduler", schedule_again=True)
         else:
