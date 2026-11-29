@@ -1037,6 +1037,7 @@ class Event:
                  availability_input_timer: Optional[datetime] = None,
                  attendee_ids: Optional[set[int]] = None,
                  attendees_left_at: Optional[datetime] = None,
+                 started_at: Optional[datetime] = None,
                  unresolved_participants: Optional[list[dict]] = None,
                  unresolved_scheduler_id: Optional[int] = 0,
                  unresolved_rescheduler_id: Optional[int] = 0,
@@ -1096,6 +1097,8 @@ class Event:
         self.reminder_flag: bool = reminder_flag
         self.reminder_message: Message = reminder_message
         self.start_times: list[datetime] = start_times or []
+        # When the current occurrence actually started, start_times keeps the scheduled start
+        self.started_at: Optional[datetime] = started_at
         self.duration: timedelta = duration
         self.multi_event: bool = multi_event
         self.timeout_at: datetime = timeout_at or now() + DEFAULT_EVENT_TIMEOUT
@@ -1341,7 +1344,7 @@ class Event:
         return [
             TimeBlock(start_time=start_time, end_time=start_time + event.scheduled_duration)
             for event in conflicting_events
-            for start_time in event.start_times
+            for start_time in event.current_start_times
         ]
 
     def compare_availabilities(self) -> None:
@@ -1578,11 +1581,10 @@ class Event:
         except Exception as e:
             logger.error(f"[{self}] Failed to start: {e}")
             return False
-        try:
-            self.start_times[0] = now()
-        except Exception as e:
-            logger.warning(f"[{self}] Error getting start time: {e}")
-            self.start_times.append(now())
+        self.started_at = now()
+        if not self.start_times:
+            logger.warning(f"[{self}] Started without a start time, using the actual start")
+            self.start_times.append(self.started_at)
         self.started = True
         self.attendee_ids = set()
         self.attendees_left_at = None
@@ -1592,7 +1594,7 @@ class Event:
         # Push back start times of all other events that share
         # this voice channel or participants to start after the end of this event
         buffer_time = timedelta(minutes=EVENT_BUFFER_MINUTES)
-        buffered_end = self.start_times[0] + self.duration + buffer_time
+        buffered_end = self.started_at + self.duration + buffer_time
         affected_events = []
         for event in client.events:
             # A running event has already started, so it can't be pushed back
@@ -1767,7 +1769,7 @@ class Event:
         Events at an external location end once their duration has passed instead.
         """
         if self.is_external:
-            if now() >= self.start_times[0] + self.scheduled_duration:
+            if now() >= self.current_start_time + self.scheduled_duration:
                 await self.end(f'Event ended by {client.user} because its duration passed.')
             return
         in_channel_ids = {participant.member.id for participant in self.participants
@@ -1811,6 +1813,7 @@ class Event:
             self.event_buttons = None
             self.started = False
             self.ended = False
+            self.started_at = None
             await self.update_event_buttons_message()
             logger.info(f"[{self}] Next event starts at {self.start_times[0]}")
         else:
@@ -1958,10 +1961,10 @@ class Event:
                     embed.description = f"Scheduled start time was {print_time_until(self.start_times[0])}"
             # Event is in progress
             elif end_time is None and self.started:
-                embed.timestamp = self.start_times[0]
-                embed.description = f"Started {print_time_until(self.start_times[0])}"
+                embed.timestamp = self.current_start_time
+                embed.description = f"Started {print_time_until(self.current_start_time)}"
                 embed.add_field(name="Start Time",
-                                value=f"{self.get_start_time_string()}",
+                                value=f"{print_date_time(self.current_start_time)}",
                                 inline=False)
             # Event has ended
             else:
@@ -1970,13 +1973,14 @@ class Event:
                                 inline=False)
         if self.created:
             if len(self.start_times) > 0:
+                # Scheduled starts, a started occurrence's actual start is shown above
                 start_times = ""
                 for start_time in self.start_times:
                     start_times += f"{print_date_time(start_time)}\n"
                 embed.add_field(name="Occurrences",
                                 value=start_times,
                                 inline=False)
-            embed.timestamp = self.start_times[0]
+            embed.timestamp = self.current_start_time
         if self.scheduler:
             if self.scheduler.member.avatar:
                 embed.set_footer(text=f"Scheduled by {self.scheduler}",
@@ -2343,25 +2347,6 @@ class Event:
         """
         self.timeout_at = now() + DEFAULT_EVENT_TIMEOUT
 
-    def get_start_time_string(self, index: int = 0) -> str:
-        """
-        Gets the string for the start time at the provided index.
-
-        Arguments
-        ---------
-        index: :class:`int`
-            Optional. Index of the start time to get the string for.
-            Default: 0
-
-        Returns
-        -------
-        start_time: :class:`str`
-            The string for the start time.
-        """
-        if index >= 0 and len(self.start_times) > index:
-            return f'{print_date_time(self.start_times[index])}'
-        return ''
-
     def get_availability_request_content(self) -> str:
         """
         Gets the content string for the availability message.
@@ -2473,7 +2458,7 @@ class Event:
         planned_duration = self.duration
         if end_time is not None:
             # Show the actual duration without overwriting the planned duration used by later occurrences
-            self.duration = end_time - self.start_times[0]
+            self.duration = end_time - self.current_start_time
         try:
             embeds = [self.get_general_embed(end_time=end_time)]
         finally:
@@ -2745,7 +2730,7 @@ class Event:
         cancelled: :class:`bool`
             True if the event was cancelled.
         """
-        missed = [start_time for start_time in self.start_times
+        missed = [i for i, start_time in enumerate(self.current_start_times)
                   if now() >= start_time + self.scheduled_duration + MISSED_OCCURRENCE_GRACE]
         if not missed:
             return False
@@ -2755,7 +2740,7 @@ class Event:
                               canceller="Event Scheduler", schedule_again=True)
             return True
         # The guild events were deleted with the voice channel, so only start times are left to drop
-        self.start_times = [start_time for start_time in self.start_times if start_time not in missed]
+        self.start_times = [start_time for i, start_time in enumerate(self.start_times) if i not in missed]
         self.reminder_flag = False
         await self.update_messages()
         return False
@@ -3256,7 +3241,7 @@ class Event:
 
     def follows(self, event) -> bool:
         """Indicates whether this event is scheduled to start when the provided event ends, or before."""
-        return self.start_times[0] <= event.start_times[0] + event.scheduled_duration + timedelta(minutes=EVENT_BUFFER_MINUTES)
+        return self.current_start_time <= event.current_start_time + event.scheduled_duration + timedelta(minutes=EVENT_BUFFER_MINUTES)
 
     @property
     def location_has_active_event(self) -> bool:
@@ -3372,7 +3357,8 @@ class Event:
         guild_event = self.guild.get_scheduled_event(guild_event_id) or self.scheduled_events[index]
         if guild_event.status not in (EventStatus.scheduled, EventStatus.active):
             return []
-        start_time = self.start_times[index]
+        # A started guild event's start time isn't edited, so its end time follows the actual start
+        start_time = self.current_start_times[index]
         end_time = start_time + self.scheduled_duration
         kwargs = {}
         if guild_event.name != self.name:
@@ -3453,9 +3439,9 @@ class Event:
         for other_event in client.events:
             if other_event is self or not other_event.created or other_event.is_external or other_event.location_key != location_key:
                 continue
-            for start_time in self.start_times:
+            for start_time in self.current_start_times:
                 timeblock = TimeBlock(start_time=start_time, end_time=start_time + self.scheduled_duration)
-                for other_start_time in other_event.start_times:
+                for other_start_time in other_event.current_start_times:
                     if timeblock.overlaps_with(TimeBlock(start_time=other_start_time,
                                                          end_time=other_start_time + other_event.scheduled_duration)):
                         return other_event
@@ -3471,7 +3457,7 @@ class Event:
         Returns None when nobody limits it.
         """
         limit = None
-        for start_time in self.start_times:
+        for start_time in self.current_start_times:
             anchor = max(start_time, now())
             for participant in self.participants:
                 if not participant.subscribed or participant.is_bot or not participant.answered:
@@ -3492,7 +3478,7 @@ class Event:
         are saved as removed times. Returns (None, None) when none of them have another event after it.
         """
         limit, other_event_name = None, None
-        for start_time in self.start_times:
+        for start_time in self.current_start_times:
             for participant in self.participants:
                 if not participant.subscribed or participant.is_bot:
                     continue
@@ -3511,11 +3497,11 @@ class Event:
         Returns (None, None) when nothing follows, such as for an external location.
         """
         limit, limiting_event = None, None
-        for start_time in self.start_times:
+        for start_time in self.current_start_times:
             for event in client.events:
                 if not event.created or not event.shares_voice_channel(self):
                     continue
-                for other_start_time in event.start_times:
+                for other_start_time in event.current_start_times:
                     if other_start_time <= start_time:
                         continue
                     gap = other_start_time - start_time - timedelta(minutes=EVENT_BUFFER_MINUTES)
@@ -3539,15 +3525,32 @@ class Event:
         return self.duration if self.duration_minutes != 0 else timedelta(minutes=DEFAULT_EVENT_DURATION)
 
     @property
+    def current_start_time(self) -> datetime:
+        """When the current occurrence actually started, or is scheduled to start if it hasn't started."""
+        if self.started and self.started_at is not None:
+            return self.started_at
+        return self.start_times[0]
+
+    @property
+    def current_start_times(self) -> list[datetime]:
+        """
+        The start times, with the current occurrence's actual start once it has started,
+        for the times the event takes up. start_times keeps the scheduled starts.
+        """
+        if self.started and self.started_at is not None and self.start_times:
+            return [self.started_at] + self.start_times[1:]
+        return list(self.start_times)
+
+    @property
     def timeblock(self) -> TimeBlock:
-        return TimeBlock(start_time=self.start_times[0],
-                         end_time=self.start_times[0] + self.duration)
+        return TimeBlock(start_time=self.current_start_time,
+                         end_time=self.current_start_time + self.duration)
 
     @property
     def timeblocks(self) -> list[TimeBlock]:
         return [TimeBlock(start_time=start_time,
                           end_time=start_time + self.duration)
-                for start_time in self.start_times]
+                for start_time in self.current_start_times]
 
     @property
     def mins_until_start(self) -> int:
@@ -3782,6 +3785,18 @@ class Event:
             logger.warning(f'Failed to read attendee data: {e}')
             event_attendee_ids = set()
             event_attendees_left_at = None
+        # Actual start of the current occurrence. Data saved before it was tracked
+        # had the actual start in place of the scheduled one in start_times.
+        try:
+            if "started_at" in data:
+                event_started_at = data["started_at"]
+                if event_started_at is not None:
+                    event_started_at = datetime.fromisoformat(event_started_at)
+            else:
+                event_started_at = event_start_times[0] if event_started and event_start_times else None
+        except Exception as e:
+            logger.warning(f'Failed to read started at data: {e}')
+            event_started_at = event_start_times[0] if event_started and event_start_times else None
 
         # Blocked users, dropped when their member can't be found since blocks are short
         event_blocked_users = [Participant.from_dict(event_guild, blocked_data) for blocked_data in data.get("blocked_users", [])]
@@ -3825,6 +3840,7 @@ class Event:
             availability_input_timer=event_availability_input_timer,
             attendee_ids=event_attendee_ids,
             attendees_left_at=event_attendees_left_at,
+            started_at=event_started_at,
             unresolved_participants=event_unresolved_participants,
             unresolved_scheduler_id=data["scheduler_id"],
             unresolved_rescheduler_id=data["rescheduler_id"],
@@ -3933,6 +3949,7 @@ class Event:
             'availability_input_timer': self.availability_input_timer.isoformat() if self.availability_input_timer is not None else None,
             'attendee_ids': sorted(self.attendee_ids),
             'attendees_left_at': self.attendees_left_at.isoformat() if self.attendees_left_at is not None else None,
+            'started_at': self.started_at.isoformat() if self.started_at is not None else None,
             'voice_channel_prompt_message_id': voice_channel_prompt_message_id,
             'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)]
         }
@@ -5600,7 +5617,7 @@ async def edit_event(event: Event,
                 event.location = location or None
                 event.voice_channel = voice_channel if event.location is None else None
                 if event.created:
-                    for scheduled_event, start_time in zip(event.scheduled_events, event.start_times):
+                    for scheduled_event, start_time in zip(event.scheduled_events, event.current_start_times):
                         await scheduled_event.edit(entity_type=event.entity_type, **event.get_location_kwargs(start_time))
                 embed.add_field(name="Location",
                                 value=f"{old_location} -> {event.location_string}",
@@ -5682,7 +5699,7 @@ async def edit_event(event: Event,
                 event.duration = new_duration
                 if event.created:
                     failed = False
-                    for scheduled_event, start_time in zip(event.scheduled_events, event.start_times):
+                    for scheduled_event, start_time in zip(event.scheduled_events, event.current_start_times):
                         # Discord can't end a guild event in the past, the bot ends it instead
                         if start_time + event.scheduled_duration <= now():
                             continue
@@ -5693,7 +5710,7 @@ async def edit_event(event: Event,
                             failed = True
                     if failed:
                         note += "\nThe Discord event couldn't be updated, so it may still show the old end time."
-                if event.started and now() >= event.start_times[0] + event.scheduled_duration:
+                if event.started and now() >= event.current_start_time + event.scheduled_duration:
                     if event.is_external:
                         note += "\nIt has already run longer than that, so it will end now."
                     else:
@@ -6030,7 +6047,7 @@ async def create(event_name: str,
         for other_event in client.events:
             if not other_event.created:
                 continue
-            for other_start_time in other_event.start_times:
+            for other_start_time in other_event.current_start_times:
                 other_timeblock = TimeBlock(start_time=other_start_time,
                                             end_time=other_start_time + other_event.duration)
                 # Events at the same external location can overlap

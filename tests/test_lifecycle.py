@@ -86,9 +86,15 @@ class TestStart:
         run(event.start(reason="test"))
         assert event.started
         assert scheduled_event.status == EventStatus.active
-        assert abs(event.start_times[0] - env.sched.now()) <= timedelta(minutes=1)
+        assert abs(event.started_at - env.sched.now()) <= timedelta(minutes=1)
         assert event.event_buttons.converted
         assert reminder.deleted and event.reminder_message is None
+
+    def test_keeps_scheduled_start_time(self, env):
+        event, (scheduled_event,) = make_created_event(env)
+        run(event.start(reason="test"))
+        assert event.start_times == [scheduled_event.start_time]
+        assert event.current_start_time == event.started_at
 
     def test_failure_to_start_guild_event_leaves_event_unstarted(self, env):
         event, (scheduled_event,) = make_created_event(env)
@@ -112,7 +118,7 @@ class TestStart:
         soon.event_buttons = fake_event_buttons()
         later.event_buttons = fake_event_buttons()
         run(event.start())
-        expected_end = event.start_times[0] + event.duration + timedelta(minutes=env.sched.EVENT_BUFFER_MINUTES)
+        expected_end = event.started_at + event.duration + timedelta(minutes=env.sched.EVENT_BUFFER_MINUTES)
         assert soon.start_times[0] == expected_end
         assert later.start_times[0] == now + timedelta(days=2)
         assert soon.event_buttons.start_end_button.disabled
@@ -201,7 +207,7 @@ class TestStart:
         shared.voice_channel = other_voice_channel
         shared.event_buttons = fake_event_buttons()
         run(event.start())
-        assert shared.start_times[0] == event.start_times[0] + event.duration
+        assert shared.start_times[0] == event.started_at + event.duration
         # Different channel, so its start button stays enabled
         assert not shared.event_buttons.start_end_button.disabled
 
@@ -444,7 +450,9 @@ class TestPrepNextScheduledEvent:
         event.event_buttons_message = buttons_message
         event.reminder_message = reminder
         event.ended = True
+        event.started_at = env.sched.now()
         run(event.prep_next_scheduled_event())
+        assert event.started_at is None
         assert event.scheduled_events == [second]
         assert event.start_times == [second.start_time]
         assert buttons_message.edits == [{"view": None}]
@@ -463,6 +471,45 @@ class TestPrepNextScheduledEvent:
         event, _ = make_created_event(env)
         run(event.prep_next_scheduled_event())
         assert event not in env.sched.client.events
+
+
+class TestActualStart:
+    """start_times keeps the scheduled starts, while the times a running event takes up follow its actual start."""
+
+    def test_timeblocks_follow_actual_start(self, env):
+        event, _ = make_created_event(env, days=(1, 2), started=True, started_at=at(1, 21))
+        assert event.start_times == [at(1, 20), at(2, 20)]
+        assert event.current_start_times == [at(1, 21), at(2, 20)]
+        assert [timeblock.start_time for timeblock in event.timeblocks] == [at(1, 21), at(2, 20)]
+        assert (event.timeblock.start_time, event.timeblock.end_time) == (at(1, 21), at(1, 21) + event.duration)
+
+    def test_unstarted_event_uses_scheduled_start(self, env):
+        event, _ = make_created_event(env, days=(1, 2), started_at=at(1, 21))
+        assert event.current_start_time == at(1, 20)
+        assert event.current_start_times == [at(1, 20), at(2, 20)]
+
+    def test_external_event_runs_its_duration_from_actual_start(self, env):
+        event, _ = make_created_event(env, location="The Park", started=True)
+        now = env.sched.now()
+        event.start_times[0] = now - timedelta(hours=3)
+        event.started_at = now - timedelta(hours=1)
+        run(event.end_if_participants_leave_vc())
+        assert not event.ended
+        event.started_at = now - event.duration
+        run(event.end_if_participants_leave_vc())
+        assert event.ended
+
+    def test_follows_active_event_by_its_actual_start(self, env):
+        active, _ = make_created_event(env, started=True, started_at=at(1, 21))
+        later = env.make_event([env.make_participant("b")], created=True, start_times=[at(1, 22, 30)])
+        # Scheduled to end at 22:00, but running until 23:00 since it started late
+        assert later.follows(active)
+
+    def test_starting_without_a_start_time_uses_actual_start(self, env):
+        event, _ = make_created_event(env)
+        event.start_times.clear()
+        run(event.start(reason="test"))
+        assert event.start_times == [event.started_at]
 
 
 class TestTimeout:
@@ -1970,6 +2017,28 @@ class TestGeneralEmbedStartTime:
         assert embed.description == f"Started <t:{start_timestamp}:R>"
         started_fields = [field.value for field in embed.fields if field.name == "Start Time"]
         assert started_fields == [f"<t:{start_timestamp}:F>"]
+
+    def occurrences(self, embed):
+        return [field.value for field in embed.fields if field.name == "Occurrences"]
+
+    def test_started_event_occurrences_keep_scheduled_start(self, env):
+        event, (first, second) = make_created_event(env, days=(1, 2))
+        run(event.start(reason="test"))
+        embed = event.get_general_embed()
+        start_timestamp = int(event.started_at.timestamp())
+        assert embed.description == f"Started <t:{start_timestamp}:R>"
+        assert [field.value for field in embed.fields if field.name == "Start Time"] == [f"<t:{start_timestamp}:F>"]
+        assert self.occurrences(embed) == [f"<t:{int(first.start_time.timestamp())}:F>\n<t:{int(second.start_time.timestamp())}:F>\n"]
+        assert embed.timestamp == event.started_at
+
+    def test_ended_event_shows_actual_duration(self, env):
+        event, _ = make_created_event(env)
+        run(event.start(reason="test"))
+        event.started_at -= timedelta(minutes=30)
+        planned = event.duration
+        embed = event.get_event_buttons_message_embeds(end_time=event.started_at + timedelta(minutes=45))[0]
+        assert [field.value for field in embed.fields if field.name == "Duration"] == ["45 minutes"]
+        assert event.duration == planned
 
     def test_ended_event_keeps_its_status(self, env):
         event, _ = make_created_event(env, started=True)
