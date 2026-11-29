@@ -574,6 +574,37 @@ class TestPersistence:
         assert loaded.attendee_ids == {a.member.id, b.member.id}
         assert loaded.attendees_left_at == left_at
 
+    def test_round_trips_started_at(self, env, monkeypatch):
+        started_at = datetime.now().astimezone().replace(microsecond=0)
+        event = env.make_event([env.make_participant("a")], started=True, started_at=started_at)
+        scheduled = list(event.start_times)
+        loaded = self.load(env, monkeypatch, self.save_data(env, event))
+        assert loaded.started_at == started_at
+        assert loaded.start_times == scheduled
+
+    def test_legacy_started_event_uses_saved_start_as_actual_start(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")], started=True,
+                               start_times=[datetime.now().astimezone().replace(microsecond=0)])
+        data = self.save_data(env, event)
+        del data["started_at"]
+        loaded = self.load(env, monkeypatch, data)
+        assert loaded.started_at == loaded.start_times[0]
+
+    def test_legacy_unstarted_event_has_no_actual_start(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")])
+        data = self.save_data(env, event)
+        del data["started_at"]
+        loaded = self.load(env, monkeypatch, data)
+        assert loaded.started_at is None
+
+    def test_malformed_started_at_falls_back_to_saved_start(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")], started=True,
+                               start_times=[datetime.now().astimezone().replace(microsecond=0)])
+        data = self.save_data(env, event)
+        data["started_at"] = "not a time"
+        loaded = self.load(env, monkeypatch, data)
+        assert loaded.started_at == loaded.start_times[0]
+
     def test_legacy_data_without_attendees(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")], started=True)
         data = self.save_data(env, event)

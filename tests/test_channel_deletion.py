@@ -189,6 +189,14 @@ class TestVoiceChannelDeleted:
         env.make_event([env.make_participant("c")], voice_channel=other_channel, start_times=[at(1, 20)])
         assert event.get_voice_channel_conflict(other_channel) is None
 
+    def test_running_event_conflicts_by_its_actual_start(self, env):
+        event, _ = make_created_event(env)
+        other_channel = add_voice_channel(env)
+        # Scheduled to end at 20:00, but started late so it runs into this event
+        env.make_event([env.make_participant("b")], voice_channel=other_channel, created=True, started=True,
+                       start_times=[at(1, 18)], scheduled_events=[FakeScheduledEvent(at(1, 18))], started_at=at(1, 19))
+        assert event.get_voice_channel_conflict(other_channel) is not None
+
     def test_cancel_button_opens_cancel_modal(self, env):
         participant = env.make_participant("a")
         event = env.make_event([participant])
