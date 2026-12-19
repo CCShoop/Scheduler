@@ -1013,6 +1013,8 @@ class Event:
         Member ids of participants who have been in the voice channel during the current occurrence.
     attendees_left_at: :class:`Optional[datetime]`
         When enough attendees were first out of the voice channel to end the event, None if they aren't.
+    voice_status_channel_id: :class:`Optional[int]`
+        The voice channel whose status the bot set to the running event's name, None if it hasn't set one.
     cancelled: :class:`bool`
         Indicator of whether or not the event has been cancelled entirely, rather than just one occurrence.
     scheduled_events: :class:`Optional[list]`
@@ -1071,6 +1073,7 @@ class Event:
                  availability_input_timer: Optional[datetime] = None,
                  attendee_ids: Optional[set[int]] = None,
                  attendees_left_at: Optional[datetime] = None,
+                 voice_status_channel_id: Optional[int] = None,
                  started_at: Optional[datetime] = None,
                  unresolved_participants: Optional[list[dict]] = None,
                  unresolved_scheduler_id: Optional[int] = 0,
@@ -1129,6 +1132,7 @@ class Event:
         self.guild_event_completed: bool = False
         self.attendee_ids: set[int] = attendee_ids if attendee_ids is not None else set()
         self.attendees_left_at: Optional[datetime] = attendees_left_at
+        self.voice_status_channel_id: Optional[int] = voice_status_channel_id
         self.cancelled: bool = False
         self.scheduled_events: list[ScheduledEvent] = scheduled_events if scheduled_events is not None else []
         self.reminder_flag: bool = reminder_flag
@@ -1647,6 +1651,7 @@ class Event:
         self.started = True
         self.attendee_ids = set()
         self.attendees_left_at = None
+        await self.update_voice_channel_status(reason)
         self.announce("starting")
         self.event_buttons.convert()
         await self.update_event_buttons_message()
@@ -1719,6 +1724,45 @@ class Event:
         except Exception as e:
             logger.error(f"[{self}] Failed to close stage: {e}")
 
+    async def update_voice_channel_status(self, reason: str) -> None:
+        """
+        Shows the running event's name as its voice channel's status, so the channel list shows what's happening there,
+        and clears the status the bot set on a channel the event moved out of.
+        Stages show the event as their topic instead, and typed locations have no channel.
+        """
+        channel = self.voice_channel
+        running = (self.started and not self.ended and not self.cancelled
+                   and not self.is_external and not self.is_stage and channel is not None)
+        if self.voice_status_channel_id is not None and (not running or channel.id != self.voice_status_channel_id):
+            await self.clear_voice_channel_status(reason)
+        if not running:
+            return
+        if not channel.permissions_for(self.guild.me).set_voice_channel_status:
+            logger.info(f"[{self}] Not setting the status of {channel.name}, the bot lacks Set Voice Channel Status there")
+            return
+        try:
+            await channel.edit(status=self.name, reason=reason)
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to set the status of {channel.name}: {e}")
+            return
+        self.voice_status_channel_id = channel.id
+        logger.info(f"[{self}] Set the status of {channel.name}")
+
+    async def clear_voice_channel_status(self, reason: str) -> None:
+        """Clears the voice channel status the bot set for the event, if it set one."""
+        channel_id, self.voice_status_channel_id = self.voice_status_channel_id, None
+        if channel_id is None:
+            return
+        # Gone with its status if it was deleted
+        channel = self.guild.get_channel(channel_id)
+        if channel is None:
+            return
+        try:
+            await channel.edit(status=None, reason=reason)
+            logger.info(f"[{self}] Cleared the status of {channel.name}")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to clear the status of {channel.name}: {e}")
+
     async def start_if_participants_in_vc(self) -> None:
         """
         Starts the event if all of the participants are in the voice channel
@@ -1756,6 +1800,7 @@ class Event:
         self.ended = True
         self.announce("ending")
         await self.close_stage(reason)
+        await self.clear_voice_channel_status(reason)
         # Ended rather than deleted, so its link keeps showing a card of the ended event
         try:
             self.guild_event_completed = await self.complete_guild_event(self.scheduled_events[0], reason=reason)
@@ -2850,6 +2895,7 @@ class Event:
             await self.delete_voice_channel_prompt()
         if self.started:
             await self.close_stage(f"Cancelled by {canceller}: {reason}")
+        await self.clear_voice_channel_status(f"Cancelled by {canceller}: {reason}")
         try:
             if len(self.scheduled_events) > 0:
                 await self.delete_guild_event(self.scheduled_events[0], reason=f"Cancelled by {canceller}: {reason}")
@@ -3020,6 +3066,7 @@ class Event:
         self.cancelled = True
         if self.started:
             await self.close_stage(f"Cancelled by {client.user}: {reason}")
+        await self.clear_voice_channel_status(f"Cancelled by {client.user}: {reason}")
         for scheduled_event in self.scheduled_events:
             try:
                 await self.delete_guild_event(scheduled_event, reason=f"Cancelled by {client.user}: {reason}")
@@ -4015,6 +4062,11 @@ class Event:
             logger.warning(f'Failed to read availability input timer data: {e}')
             event_availability_input_timer = None
 
+        # Missing from data saved before the bot set voice channel statuses
+        event_voice_status_channel_id = data.get("voice_status_channel_id")
+        if not isinstance(event_voice_status_channel_id, int):
+            event_voice_status_channel_id = None
+
         # Attendees of the current occurrence, missing from data saved before they were tracked
         try:
             event_attendee_ids = set(data.get("attendee_ids", []))
@@ -4081,6 +4133,7 @@ class Event:
             availability_input_timer=event_availability_input_timer,
             attendee_ids=event_attendee_ids,
             attendees_left_at=event_attendees_left_at,
+            voice_status_channel_id=event_voice_status_channel_id,
             started_at=event_started_at,
             unresolved_participants=event_unresolved_participants,
             unresolved_scheduler_id=data["scheduler_id"],
@@ -4192,6 +4245,7 @@ class Event:
             'availability_input_timer': self.availability_input_timer.isoformat() if self.availability_input_timer is not None else None,
             'attendee_ids': sorted(self.attendee_ids),
             'attendees_left_at': self.attendees_left_at.isoformat() if self.attendees_left_at is not None else None,
+            'voice_status_channel_id': self.voice_status_channel_id,
             'started_at': self.started_at.isoformat() if self.started_at is not None else None,
             'voice_channel_prompt_message_id': voice_channel_prompt_message_id,
             'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)]
@@ -5854,6 +5908,8 @@ async def edit_event(event: Event,
                 if event.created:
                     for scheduled_event in event.scheduled_events:
                         await scheduled_event.edit(name=event.name)
+                if event.started:
+                    await event.update_voice_channel_status("Event renamed with /edit.")
                 embed.add_field(name="Name",
                                 value=f"{old_name[:20]} -> {event.get_limited_name(20)}",
                                 inline=False)
@@ -5875,6 +5931,8 @@ async def edit_event(event: Event,
                 if event.created:
                     for scheduled_event, start_time in zip(event.scheduled_events, event.current_start_times):
                         await scheduled_event.edit(entity_type=event.entity_type, **event.get_location_kwargs(start_time))
+                if event.started:
+                    await event.update_voice_channel_status("Event moved with /edit.")
                 embed.add_field(name="Location",
                                 value=f"{old_location} -> {event.location_string}",
                                 inline=False)

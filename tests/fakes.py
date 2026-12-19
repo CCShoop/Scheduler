@@ -202,6 +202,33 @@ class FakeTextChannel:
         return self.messages[message_id]
 
 
+class FakeVoiceChannel:
+    """Stands in for discord.VoiceChannel, recording the statuses the bot sets."""
+
+    def __init__(self, channel_id=2, name="General"):
+        self.id = channel_id
+        self.name = name
+        self.type = ChannelType.voice
+        self.members = []
+        self.mention = f"<#{channel_id}>"
+        self.status = None
+        # Each status set, None for clearing it
+        self.status_edits = []
+        # Whether the bot has Set Voice Channel Status here
+        self.bot_can_set_status = True
+        # Raised by edit instead of setting the status, e.g. a Discord outage
+        self.edit_error = None
+
+    def permissions_for(self, member):
+        return SimpleNamespace(view_channel=True, set_voice_channel_status=self.bot_can_set_status)
+
+    async def edit(self, status=None, reason=None):
+        if self.edit_error is not None:
+            raise self.edit_error
+        self.status = status
+        self.status_edits.append(status)
+
+
 class FakeStageInstance:
     def __init__(self, channel, topic, scheduled_event_id):
         self.channel = channel

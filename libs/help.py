@@ -69,6 +69,7 @@ _topic("locations", "Locations",
          "**Starts:** When every participant is in the voice channel, from 15 minutes before the start time."
          "\n**Ends:** When everyone has left, or when at least half of 4 or more attendees (or all but 5 of more than 10) have been gone for over 5 minutes."
          "\n**Start Event button:** You must be in the voice channel to press it."
+         "\nWhile the event runs, the bot shows its name as the channel's status, if it has the Set Voice Channel Status permission."
          "\nEvents in the same voice channel can't overlap."),
         ("Stage channels",
          "Work like voice channels. When the event starts, the bot opens the stage with the event's name as its topic, and closes it when the event ends."

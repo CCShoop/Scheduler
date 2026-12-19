@@ -33,6 +33,8 @@ A Discord bot that finds a time that works for everyone and turns it into a Disc
    - Read Message History
    - Create Events and Manage Events
    - Connect and Speak, for [voice announcements](#voice-announcements)
+   - Set Voice Channel Status, to show a running event's name on its [voice channel](#locations)
+   - Mention @everyone, @here, and All Roles, only if you'll turn on [`/stagenotify`](#other-commands)
 5. Open the generated URL and add the bot to your server.
 
 ### 2. Install the dependencies
@@ -145,6 +147,8 @@ The location changes how the event starts and ends:
 | **Starts** | When every participant is in the voice channel, from 15 minutes before the start time | At the start time |
 | **Ends** | When everyone has left the voice channel, or when at least half of 4 or more attendees (or all but 5 of more than 10) have been gone for over 5 minutes | When its duration has passed |
 | **Start Event button** | You must be in the voice channel | Any participant can press it |
+
+While an event is running in a voice channel, the bot sets the channel's status to the event's name, so the channel list shows what's happening there. It updates the status if the event is renamed or moved to another voice channel with `/edit`, and clears it when the event ends or is cancelled. A status someone else sets while the event runs is cleared too. This needs the bot to have the **Set Voice Channel Status** permission in the channel; without it, events run without a status.
 
 Events in the same voice or stage channel can't overlap. Events at the same typed location can, such as separate groups at a range.
 

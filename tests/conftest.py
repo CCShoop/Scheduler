@@ -51,7 +51,7 @@ def _import_scheduler():
 scheduler = _import_scheduler()
 
 from libs.participant import Participant  # noqa: E402
-from fakes import FakeGuild, FakeTextChannel, make_member, next_id, noop  # noqa: E402
+from fakes import FakeGuild, FakeTextChannel, FakeVoiceChannel, make_member, next_id, noop  # noqa: E402
 
 
 @pytest.fixture
@@ -101,7 +101,7 @@ def env(sched, monkeypatch):
 
     guild = FakeGuild()
     text_channel = FakeTextChannel()
-    voice_channel = SimpleNamespace(id=2, name="General", members=[], mention="<#2>")
+    voice_channel = FakeVoiceChannel()
     guild.channels = {text_channel.id: text_channel, voice_channel.id: voice_channel}
     guild.voice_channels = [voice_channel]
 
