@@ -58,6 +58,11 @@ class FakeScheduledEvent:
         return self.kwargs.get("description")
 
     @property
+    def url(self):
+        # Like discord.py's, with FakeGuild's id
+        return f"https://discord.com/events/5/{self.id}"
+
+    @property
     def cover_image(self):
         return self.kwargs.get("cover_image")
 

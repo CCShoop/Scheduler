@@ -41,6 +41,7 @@ _topic("scheduling", "Scheduling",
         ("/schedule options",
          "**event_name:** The event's name, up to 100 characters. Two events can't have the same name at the same time."
          "\n**location:** A voice or stage channel, or a typed location such as an address. See the Locations topic."
+         "\n**description:** A description for the Discord event, shown on its card. Left out if blank."
          "\n**image_url:** An image for the Discord event and the bot's messages."
          "\n**include_exclude:** Choose users or roles from dropdowns to add (INCLUDE) or leave out (EXCLUDE)."
          "\n**duration:** The length in minutes, up to 1440 (24 hours). The default, 0, sets the length to however long everyone is available."
@@ -84,7 +85,7 @@ _topic("commands", "Other Commands",
        "Commands for managing events and your settings. For /schedule and /create, see the Scheduling topic.",
        Color.blue(),
        [("/edit",
-         "Change an event in the current channel: its name, location, image, duration, multi-event setting, or timeout."
+         "Change an event in the current channel: its name, location, description, image, duration, multi-event setting, or timeout. Enter none as the description to remove it."
          "\nIf the channel has more than one event, pick one from a dropdown."
          "\nChanging the image of a created event updates the Discord event. Before it's created, the image is used once it is."
          "\nA created event's duration can be lengthened up to the end of its participants' common availability, the start of another event they're in, and the start of the next event in the same voice channel."
@@ -170,7 +171,8 @@ _topic("availability", "Entering Availability",
          " It's restored if that event is cancelled or ends.")])
 
 _topic("managing", "Managing Events",
-       "Once an event is created, the bot posts a message with these buttons, and mentions participants 15 minutes before it starts.",
+       "Once an event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card,"
+       " and these buttons. It mentions participants 15 minutes before the event starts.",
        Color.magenta(),
        [("Start Event / End Event",
          "Starts the event, then changes to an End button. It can be pressed from 15 minutes before the start time."
@@ -193,7 +195,7 @@ _topic("managing", "Managing Events",
          " For a multi-event, only that occurrence is cancelled and the rest stay scheduled."),
         ("Schedule Again",
          "When an event ends or is cancelled, a Schedule Again button shows for about a week."
-         " It reuses the location and participants, and lets you change the name, duration, image URL, and start time."
+         " It reuses the location and participants, and lets you change the name, duration, image URL, start time, and description."
          "\nLeave Start Time blank to collect availability again, like /schedule."
          "\nEnter a Start Time to create the event at that time, like /create. A Duration of 0 or blank then uses 30 minutes."
          "\nIf the event's voice channel was deleted, the server's first voice channel is used."
