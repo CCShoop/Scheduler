@@ -115,6 +115,7 @@ This is the main command. The bot posts an availability message in the channel a
 |-------------------|----------|-------------|
 | `event_name`      | Yes | The event's name, up to 100 characters. Two events can't have the same name at the same time. |
 | `location`        | Yes | Where the event takes place. The voice and stage channels appear as suggestions, so press Enter to pick the first one. Or type any other location, such as an address, up to 100 characters. See [Locations](#locations). |
+| `description`     | No  | A description for the Discord event, up to 1000 characters. Discord shows it on the event's card. Left out if blank. |
 | `image_url`       | No  | An image for the Discord event and the bot's messages. |
 | `include_exclude` | No  | Sends you dropdowns of the text channel's members and their roles to add (`INCLUDE`) or leave out (`EXCLUDE`). Choose from either one. |
 | `duration`        | No  | The length in minutes, up to 1440 (24 hours). The default, `0`, sets the length to however long everyone is available. |
@@ -160,7 +161,7 @@ Use this command when you already know the time. It takes the same options as `/
 
 | Command         | What it does |
 |-----------------|--------------|
-| `/edit`         | Change an event in the current channel. You can change its name, location, image, duration, multi-event setting, or timeout. If the channel has more than one event, pick one from a dropdown. A created event's duration can be lengthened up to the end of its participants' common availability, the start of another event they're in, and the start of the next event in the same voice channel, and the bot tells you if it was cut short. Only the event's participants can edit it; anyone else who can see its channel is offered to join it first. The bot manages its Discord events, so changes made to them in Discord (other than starting, ending, or cancelling) are undone and deleted ones are recreated; use `/edit` instead. |
+| `/edit`         | Change an event in the current channel. You can change its name, location, description, image, duration, multi-event setting, or timeout. Enter `none` as the description to remove it. If the channel has more than one event, pick one from a dropdown. A created event's duration can be lengthened up to the end of its participants' common availability, the start of another event they're in, and the start of the next event in the same voice channel, and the bot tells you if it was cut short. Only the event's participants can edit it; anyone else who can see its channel is offered to join it first. The bot manages its Discord events, so changes made to them in Discord (other than starting, ending, or cancelling) are undone and deleted ones are recreated; use `/edit` instead. |
 | `/attach`       | Have the bot manage a Discord event that was created outside the bot. The `event` option suggests the server's events the bot isn't managing yet. Other events with the same name and location are added as more occurrences of it. If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant. |
 | `/availability` | Show everyone's availability for an event in the current channel. |
 | `/listevents`   | List every event the bot is managing in this server, in channels you can see. |
@@ -228,7 +229,7 @@ If you're in several events, time taken up by a created event is automatically r
 
 ## Managing a scheduled event
 
-After the event is created, the bot posts a message with these buttons:
+After the event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card with its name, time, location, description and image, and an **Interested** button. The bot's 15-minute reminder links it too. When the event is rescheduled, the link changes to the new Discord event. The message also has these buttons:
 
 | Button | What it does |
 |--------|--------------|
@@ -244,7 +245,7 @@ If an event hasn't started by an hour after its scheduled end time, the bot canc
 
 ### Schedule Again
 
-When an event ends or is cancelled, the bot shows a **Schedule Again** button for about a week. It reuses the location and participants, and lets you change the name, duration, image URL, and start time:
+When an event ends or is cancelled, the bot shows a **Schedule Again** button for about a week. It reuses the location and participants, and lets you change the name, duration, image URL, start time, and description:
 
 - Leave **Start Time** blank to start collecting availability again, as with `/schedule`.
 - Enter a **Start Time** to create the event at that time, as with `/create`. A **Duration** of `0` or blank uses 30 minutes, since an automatic length only works when collecting availability.
@@ -285,7 +286,7 @@ A packet without a `type` is treated as `"schedule"`.
 
 ### Fields
 
-Every field must be present, though some can be `null`. The exceptions are `type`, `location`, `voice_channel_id`, `scheduler_id` and `timeout_days`, which can be left out.
+Every field must be present, though some can be `null`. The exceptions are `type`, `location`, `voice_channel_id`, `scheduler_id`, `description` and `timeout_days`, which can be left out.
 
 Discord ids can be numbers or strings of digits. Use strings if your program is in JavaScript, since it can't hold ids as numbers without losing digits.
 
@@ -298,6 +299,7 @@ Discord ids can be numbers or strings of digits. Use strings if your program is 
 | `location` | string or `null` | Works like the `/schedule` `location` option: a voice or stage channel's name puts the event in that channel, and any other text, up to 100 characters, is an external location such as an address. Without `location` or `voice_channel_id`, the event uses the server's first voice channel. |
 | `scheduler_id` | id or `null` | The person the event is for, such as whoever made a reservation. Leave it out or set it to `null` when nobody in particular asked for the event. See [The scheduler](#the-scheduler). |
 | `image_url` | string or `null` | An image for the Discord event and the bot's messages. |
+| `description` | string or `null` | Optional. A description for the Discord event, up to 1000 characters, like the commands' `description` option. Leave it out, or set it to `null` or a blank string, for none. |
 | `include_exclude` | string or `null` | `"INCLUDE"` or `"EXCLUDE"`, in any case. `null` means `"INCLUDE"`. Decides whether `usernames` and `roles` are the people invited or the people left out. |
 | `usernames` | see below | Usernames or user ids to include or exclude. |
 | `roles` | see below | Role names or role ids to include or exclude. Role names ignore capitalization. |

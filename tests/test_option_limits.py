@@ -14,15 +14,15 @@ def option_limits(command):
 class TestSlashCommandLimits:
     def test_create(self, sched):
         assert option_limits(sched.create_command) == {
-            "event_name": (1, 100), "location": (1, 100), "duration": (1, 1440)}
+            "event_name": (1, 100), "location": (1, 100), "description": (1, 1000), "duration": (1, 1440)}
 
     def test_schedule(self, sched):
         assert option_limits(sched.schedule_command) == {
-            "event_name": (1, 100), "location": (1, 100), "duration": (0, 1440), "timeout": (1, 30)}
+            "event_name": (1, 100), "location": (1, 100), "description": (1, 1000), "duration": (0, 1440), "timeout": (1, 30)}
 
     def test_edit(self, sched):
         assert option_limits(sched.edit_command) == {
-            "name": (1, 100), "location": (1, 100), "duration": (0, 1440), "timeout": (1, 30)}
+            "name": (1, 100), "location": (1, 100), "description": (1, 1000), "duration": (0, 1440), "timeout": (1, 30)}
 
 
 class TestValidateEventOptions:

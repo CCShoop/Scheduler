@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from discord import (app_commands, Interaction, Intents, Client, Embed, Color, Activity,
                      ButtonStyle, EntityType, TextChannel, ActivityType, Status, EventStatus,
                      VoiceChannel, StageChannel, Message, SelectOption, ScheduledEvent, ChannelType,
-                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError)
+                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError, TextStyle)
 from discord.ui import View, Button, Modal, TextInput, TextDisplay, Select, ChannelSelect, UserSelect, RoleSelect, Label, Checkbox
 from discord.ext import tasks
 
@@ -348,10 +348,17 @@ def parse_start_time(start_time: str) -> datetime:
 MAX_LOCATION_LENGTH = 100
 # Prefixes of the location suggestions, which some clients submit along with the text instead of the suggestion's value
 LOCATION_SUGGESTION_PREFIXES = ('🔊', '🎙️', '🎙', '📍')
+# Discord's limit for a guild event's description
+MAX_DESCRIPTION_LENGTH = 1000
+# Entered as /edit's description to remove it, since a slash command option can't be set to blank
+CLEAR_DESCRIPTION = "none"
+# The description guild events were created with before events had their own
+LEGACY_GUILD_EVENT_DESCRIPTION = "Bot-generated event"
 
 # Slash command option types, which Discord enforces before the command reaches the bot
 EventName = app_commands.Range[str, 1, MAX_EVENT_NAME_LENGTH]
 Location = app_commands.Range[str, 1, MAX_LOCATION_LENGTH]
+Description = app_commands.Range[str, 1, MAX_DESCRIPTION_LENGTH]
 Duration = app_commands.Range[int, 0, MAX_EVENT_DURATION]
 CreateDuration = app_commands.Range[int, 1, MAX_EVENT_DURATION]
 TimeoutDays = app_commands.Range[int, 1, MAX_EVENT_TIMEOUT_DAYS]
@@ -360,7 +367,8 @@ TimeoutDays = app_commands.Range[int, 1, MAX_EVENT_TIMEOUT_DAYS]
 def validate_event_options(event_name: Optional[str] = None,
                            duration: Optional[int] = None,
                            timeout_days: Optional[int] = None,
-                           min_duration: int = 0) -> None:
+                           min_duration: int = 0,
+                           description: Optional[str] = None) -> None:
     """
     Checks event options that didn't come through a slash command, e.g. a modal or a json packet.
     Created events pass a min_duration of 1, since only scheduling can work out a duration of 0.
@@ -372,10 +380,17 @@ def validate_event_options(event_name: Optional[str] = None,
     """
     if event_name is not None and not 1 <= len(event_name) <= MAX_EVENT_NAME_LENGTH:
         raise Exception(f"Event name must be 1 to {MAX_EVENT_NAME_LENGTH} characters.")
+    if description is not None and len(description) > MAX_DESCRIPTION_LENGTH:
+        raise Exception(f"Description must be {MAX_DESCRIPTION_LENGTH} characters or fewer.")
     if duration is not None and not min_duration <= duration <= MAX_EVENT_DURATION:
         raise Exception(f"Duration must be {min_duration} to {MAX_EVENT_DURATION} minutes.")
     if timeout_days is not None and not 1 <= timeout_days <= MAX_EVENT_TIMEOUT_DAYS:
         raise Exception(f"Timeout must be 1 to {MAX_EVENT_TIMEOUT_DAYS} days.")
+
+
+def clean_description(description: Optional[str]) -> Optional[str]:
+    """A description without surrounding whitespace, or None if it's blank, so that it's left out."""
+    return (description or "").strip() or None
 
 
 def get_voice_channels(guild: Guild) -> list[VoiceChannel | StageChannel]:
@@ -552,6 +567,11 @@ async def parse_packet(guild_getter, data: dict, packet_type: str) -> dict:
             raise Exception(f"the scheduler can't see voice channel {voice_channel.name}")
     if data["image_url"] is not None and not isinstance(data["image_url"], str):
         raise Exception('"image_url" must be a string or null')
+    # Optional, like the commands' description option
+    description = data.get("description")
+    if description is not None and not isinstance(description, str):
+        raise Exception('"description" must be a string or null')
+    validate_event_options(description=description)
     if data["include_exclude"] is not None and not isinstance(data["include_exclude"], str):
         raise Exception('"include_exclude" must be "INCLUDE", "EXCLUDE", or null')
     check_packet_names(data, "usernames")
@@ -566,6 +586,7 @@ async def parse_packet(guild_getter, data: dict, packet_type: str) -> dict:
                    location=location,
                    scheduler_id=scheduler_id,
                    image_url=data["image_url"],
+                   description=description,
                    include_exclude=data["include_exclude"],
                    usernames=data["usernames"],
                    roles=data["roles"],
@@ -940,6 +961,8 @@ class Event:
         The text channel that event related messages will be sent in.
     image_url: :class:`Optional[str]`
         The url to an image to use for the event.
+    description: :class:`Optional[str]`
+        The description for the event's guild events, left out when None.
     scheduler: :class:`Optional[Participant]`
         The :class:`Participant` who scheduled the event.
     rescheduler: :class:`Optional[Participant]`
@@ -1014,6 +1037,7 @@ class Event:
                  guild: Guild,
                  text_channel: TextChannel,
                  image_url: Optional[str] = None,
+                 description: Optional[str] = None,
                  scheduler: Optional[Participant] = None,
                  rescheduler: Optional[Participant] = None,
                  participants: Optional[list[Participant]] = None,
@@ -1079,6 +1103,7 @@ class Event:
         self.rescheduler: Participant = rescheduler
         self.participants: list[Participant] = participants
         self.image_url: str = image_url
+        self.description: Optional[str] = clean_description(description)
         # Named by id, since names can contain "/" or be too long in bytes for a file name, e.g. in Japanese
         self.image_path: str = f'{self.id}.png'
         self.availability_buttons: AvailabilityButtons = availability_buttons
@@ -1471,8 +1496,25 @@ class Event:
             other_event.restore_availabilities(self)
             await other_event.update_messages()
 
+    @property
+    def guild_event_url(self) -> Optional[str]:
+        """
+        The link to the current occurrence's guild event, which Discord shows as a card with its details,
+        or None while there isn't one to show.
+        """
+        if not self.created or self.ended or self.cancelled or not self.scheduled_events:
+            return None
+        return self.scheduled_events[0].url
+
+    def add_guild_event_url(self, content: str) -> str:
+        """Puts the guild event's link after the content, since Discord only shows its card for links in the content."""
+        url = self.guild_event_url
+        if url is None:
+            return content
+        return f"{content}\n{url}" if content else url
+
     def get_reminder_message_content(self) -> str:
-        return self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
+        return self.add_guild_event_url(self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True))
 
     def get_reminder_message_embed(self) -> Embed:
         start_timestamp = int(self.start_times[0].timestamp())
@@ -1481,7 +1523,8 @@ class Event:
                       color=Color.orange(),
                       url=self.event_buttons_message.jump_url if self.event_buttons_message else None)
         embed.timestamp = self.start_times[0]
-        if self.image_url:
+        # The guild event's card shows the image
+        if self.image_url and self.guild_event_url is None:
             embed.set_thumbnail(url=self.image_url)
         embed.set_footer(text="Courtesy of Event Scheduler", icon_url=client.user.avatar.url)
         return embed
@@ -1855,11 +1898,15 @@ class Event:
                 logger.warning(f"[{self}] Tried to create event in the past, moving to {START_TIME_DELAY} minutes from now")
                 self.start_times[i] = now() + timedelta(minutes=START_TIME_DELAY)
                 start_time = self.start_times[i]
+            if self.description:
+                description_kwargs = {"description": self.description}
+            else:
+                description_kwargs = {}
             scheduled_event = await self.guild.create_scheduled_event(name=self.name,
-                                                                      description='Bot-generated event',
                                                                       start_time=start_time,
                                                                       entity_type=self.entity_type,
                                                                       privacy_level=self.privacy_level,
+                                                                      **description_kwargs,
                                                                       **self.get_location_kwargs(start_time))
             if scheduled_event is not None:
                 await self.save_image_to_file()
@@ -1919,7 +1966,7 @@ class Event:
             return (self.availability_input_timer + timedelta(seconds=AVAILABILITY_COOLDOWN_SECONDS)) <= datetime.now().astimezone()
         return False
 
-    def get_general_embed(self, end_time: Optional[datetime] = None) -> Embed:
+    def get_general_embed(self, end_time: Optional[datetime] = None, card: bool = False) -> Embed:
         """
         Gets the general embed for the event with status, image thumbnail, duration, location, etc.
 
@@ -1927,23 +1974,27 @@ class Event:
         ---------
         end_time: :class:`Optional[datetime]`
             If the event has ended, includes the provided end time in the embed.
+        card: :class:`bool`
+            Whether the message shows the guild event's card, which already shows
+            the name, image, location, and next start time, so the embed leaves them out.
 
         Returns
         -------
         embed: :class:`Embed`
             The general embed for the event.
         """
-        embed = Embed(title=f"{self.get_limited_name(256)}",
+        embed = Embed(title=None if card else f"{self.get_limited_name(256)}",
                       description=self.scheduling_status,
                       color=Color.green())
-        if self.image_url:
+        if self.image_url and not card:
             embed.set_thumbnail(url=self.image_url)
         embed.add_field(name="Duration",
                         value=self.duration_string,
                         inline=False)
-        embed.add_field(name="Location",
-                        value=f"{self.text_channel.mention}\n{self.location_string}",
-                        inline=False)
+        if not card:
+            embed.add_field(name="Location",
+                            value=f"{self.text_channel.mention}\n{self.location_string}",
+                            inline=False)
         if self.multi_event:
             embed.add_field(name="Multi Event",
                             value="",
@@ -1972,7 +2023,8 @@ class Event:
                                 value=f'{print_date_time(end_time)}',
                                 inline=False)
         if self.created:
-            if len(self.start_times) > 0:
+            # The card shows the next occurrence, so a single one isn't listed
+            if len(self.start_times) > (1 if card else 0):
                 # Scheduled starts, a started occurrence's actual start is shown above
                 start_times = ""
                 for start_time in self.start_times:
@@ -2435,11 +2487,15 @@ class Event:
         """
         if not self.started:
             if self.reminder_flag:
-                return self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
+                content = self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
             else:
-                return self.get_names_string(subscribed_only=True, mention=True)
+                content = self.get_names_string(subscribed_only=True, mention=True)
         else:
-            return ""
+            content = ""
+        # The guild event is deleted once the occurrence ends
+        if end_time is not None:
+            return content
+        return self.add_guild_event_url(content)
 
     def get_event_buttons_message_embeds(self, end_time: Optional[datetime] = None) -> list[Embed]:
         """
@@ -2460,7 +2516,9 @@ class Event:
             # Show the actual duration without overwriting the planned duration used by later occurrences
             self.duration = end_time - self.current_start_time
         try:
-            embeds = [self.get_general_embed(end_time=end_time)]
+            # The guild event's card shows what the embed would repeat
+            card = end_time is None and self.guild_event_url is not None
+            embeds = [self.get_general_embed(end_time=end_time, card=card)]
         finally:
             self.duration = planned_duration
         return embeds
@@ -3272,6 +3330,21 @@ class Event:
         cover_image = guild_event.cover_image
         self.guild_event_image_keys[guild_event.id] = cover_image.key if cover_image is not None else None
 
+    async def clear_legacy_guild_event_descriptions(self) -> None:
+        """
+        Removes the placeholder description that guild events were created with before events had their own,
+        since Discord shows it on the event's link. Events with a description keep theirs.
+        """
+        if self.description:
+            return
+        for scheduled_event in self.scheduled_events:
+            if getattr(scheduled_event, "description", None) != LEGACY_GUILD_EVENT_DESCRIPTION:
+                continue
+            try:
+                self.remember_guild_event(await scheduled_event.edit(description=None))
+            except Exception as e:
+                logger.warning(f"[{self}] Error removing placeholder guild event description: {e}")
+
     async def delete_guild_event(self, scheduled_event: ScheduledEvent, reason: str) -> None:
         """Deletes one of the event's guild events, remembering that the bot did so that it isn't recreated."""
         self.bot_deleted_guild_event_ids.add(scheduled_event.id)
@@ -3670,6 +3743,9 @@ class Event:
         # Image url
         event_image_url = data["image_url"]
 
+        # Description, which data saved before descriptions doesn't have
+        event_description = data.get("description") or None
+
         # Ready to create
         event_ready_to_create = data["ready_to_create"]
 
@@ -3823,6 +3899,7 @@ class Event:
             location=event_location,
             participants=event_participants,
             image_url=event_image_url,
+            description=event_description,
             event_buttons_message=event_event_buttons_message,
             event_buttons=None,
             ready_to_create=event_ready_to_create,
@@ -3854,6 +3931,7 @@ class Event:
                 event.rescheduler = participant
         for guild_event in loaded_guild_events:
             event.remember_guild_event(guild_event)
+        await event.clear_legacy_guild_event_descriptions()
         await event.resolve_participants()
         if event.voice_channel_missing:
             if event.created:
@@ -3934,6 +4012,7 @@ class Event:
             'rescheduler_id': rescheduler_id,
             'participants': participants,
             'image_url': image_url,
+            'description': self.description or '',
             'event_buttons_message_id': event_buttons_message_id,
             'ready_to_create': self.ready_to_create,
             'created': self.created,
@@ -4005,6 +4084,8 @@ class ScheduleAgainModal(Modal):
         The duration for the reused event.
     image_url: :class:`str`
         The image url for the reused event.
+    event_description: :class:`str`
+        The description for the reused event, left out if blank.
     """
 
     def __init__(self, event: Event, after_buttons: View = None, *args, **kwargs) -> None:
@@ -4031,10 +4112,16 @@ class ScheduleAgainModal(Modal):
         self.event_start_time = TextInput(label="Start Time",
                                           placeholder="ISO 8601 format or a 24-hour time",
                                           required=False)
+        self.event_description = TextInput(label="Description",
+                                           style=TextStyle.paragraph,
+                                           default=event.description or "",
+                                           max_length=MAX_DESCRIPTION_LENGTH,
+                                           required=False)
         self.add_item(self.event_name)
         self.add_item(self.event_duration)
         self.add_item(self.event_image_url)
         self.add_item(self.event_start_time)
+        self.add_item(self.event_description)
 
     async def on_submit(self, interaction: Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -4049,6 +4136,7 @@ class ScheduleAgainModal(Modal):
                                             ephemeral=True)
             return
         event_image_url = self.event_image_url.value
+        event_description = self.event_description.value
         voice_channel, location = self.event.voice_channel, self.event.location
         voice_channels = get_voice_channels(self.event.guild)
         # The voice channel was deleted, even if only after the event ended, so the server's first one is used instead
@@ -4074,6 +4162,7 @@ class ScheduleAgainModal(Modal):
                              start_time=event_start_time,
                              scheduler_id=interaction.user.id,
                              image_url=event_image_url,
+                             description=event_description,
                              usernames=self.event.participants,
                              duration=event_duration)
                 followup = await interaction.followup.send(content="Event created.",
@@ -4093,6 +4182,7 @@ class ScheduleAgainModal(Modal):
                            location=location,
                            scheduler_id=interaction.user.id,
                            image_url=event_image_url,
+                           description=event_description,
                            usernames=", ".join([str(p.member.id) for p in self.event.participants]),
                            duration=event_duration)
             followup = await interaction.followup.send(content="Event scheduling started.",
@@ -4951,6 +5041,7 @@ class AfterButtons(View):
                       guild=guild,
                       text_channel=text_channel,
                       image_url=data["image_url"] or None,
+                      description=data.get("description") or None,
                       participants=participants,
                       duration=timedelta(minutes=data["duration"]),
                       multi_event=data["multi_event"])
@@ -5573,8 +5664,9 @@ async def edit_event(event: Event,
                      duration: Optional[int] = None,
                      multi_event: Optional[bool] = None,
                      timeout_days: Optional[int] = None,
-                     location: Optional[str] = None) -> None:
-    validate_event_options(event_name=name, duration=duration, timeout_days=timeout_days)
+                     location: Optional[str] = None,
+                     description: Optional[str] = None) -> None:
+    validate_event_options(event_name=name, duration=duration, timeout_days=timeout_days, description=description)
     embed = Embed(title=f"{event} Edited",
                   description=f"{event} has been edited.",
                   color=Color.orange())
@@ -5621,6 +5713,24 @@ async def edit_event(event: Event,
                         await scheduled_event.edit(entity_type=event.entity_type, **event.get_location_kwargs(start_time))
                 embed.add_field(name="Location",
                                 value=f"{old_location} -> {event.location_string}",
+                                inline=False)
+        # Description, CLEAR_DESCRIPTION or a blank one removes it
+        if description is not None:
+            if description.strip().lower() == CLEAR_DESCRIPTION:
+                description = ""
+            new_description = clean_description(description)
+            if new_description == event.description:
+                embed.add_field(name="Description (Unchanged)",
+                                value="The new description is the same as the old description" if new_description
+                                else "The event has no description",
+                                inline=False)
+            else:
+                event.description = new_description
+                if event.created:
+                    for scheduled_event in event.scheduled_events:
+                        event.remember_guild_event(await scheduled_event.edit(description=event.description))
+                embed.add_field(name="Description",
+                                value="Removed" if event.description is None else event.description,
                                 inline=False)
         # Image URL
         if image_url is not None:
@@ -5871,6 +5981,7 @@ async def on_message(message: Message):
 @app_commands.describe(event_name='Name for the event.')
 @app_commands.describe(location='Voice channel for the event, or type a location such as an address.')
 @app_commands.describe(start_time='Start time (in Eastern Time or ISO format) for the event.')
+@app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url='URL to an image for the event.')
 @app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
 @app_commands.describe(duration=f'Event duration in minutes ({DEFAULT_EVENT_DURATION} minutes default).')
@@ -5878,6 +5989,7 @@ async def create_command(interaction: Interaction,
                          event_name: EventName,
                          location: Location,
                          start_time: str,
+                         description: Optional[Description] = None,
                          image_url: Optional[str] = None,
                          include_exclude: Optional[INCLUDE_EXCLUDE] = None,
                          duration: Optional[CreateDuration] = DEFAULT_EVENT_DURATION):
@@ -5906,6 +6018,7 @@ async def create_command(interaction: Interaction,
                      start_time=start_time,
                      scheduler_id=interaction.user.id,
                      image_url=image_url,
+                     description=description,
                      include_exclude=include_exclude or INCLUDE,
                      usernames=participants,
                      roles=roles,
@@ -5930,6 +6043,7 @@ async def create(event_name: str,
                  start_time: datetime or str,
                  scheduler_id: Optional[int] = None,
                  image_url: Optional[str] = None,
+                 description: Optional[str] = None,
                  include_exclude: Optional[INCLUDE_EXCLUDE] = INCLUDE,
                  usernames: Optional[str] or Optional[list[str]] or Optional[list[int]] or Optional[list[Participant]] = None,
                  roles: Optional[str] or Optional[list[str]] = None,
@@ -5957,6 +6071,8 @@ async def create(event_name: str,
         that nobody in particular asked for. A scheduler who can't see the text channel isn't invited.
     image_url: :class:`Optional[str]`
         The URL for the image.
+    description: :class:`Optional[str]`
+        The description for the Discord event, left out if blank.
     include_exclude: :class:`Optional[INCLUDE_EXCLUDE]`
         Whether to include or exclude the usernames/ids/roles.
         Default: INCLUDE
@@ -5984,7 +6100,7 @@ async def create(event_name: str,
     Exception: :class:`Exception`
         A string message describing the error.
      """
-    validate_event_options(event_name=event_name, duration=duration, min_duration=1)
+    validate_event_options(event_name=event_name, duration=duration, min_duration=1, description=description)
     # Location
     if location is None and voice_channel is None and not get_voice_channels(guild):
         logger.info(f"[{event_name}] Scheduling cancelled due to no location and no voice channel in guild")
@@ -6071,6 +6187,7 @@ async def create(event_name: str,
                   guild=guild,
                   text_channel=text_channel,
                   image_url=image_url,
+                  description=description,
                   duration=duration,
                   start_times=start_times)
     await event.make_scheduled_events()
@@ -6086,6 +6203,7 @@ async def create(event_name: str,
 @client.tree.command(name='schedule', description='Schedule an event.')
 @app_commands.describe(event_name='Name for the event.')
 @app_commands.describe(location='Voice channel for the event, or type a location such as an address.')
+@app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url="URL to an image for the event.")
 @app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
 @app_commands.describe(duration='Event duration in minutes (0 minutes default, duration calculated based on participant availability).')
@@ -6094,6 +6212,7 @@ async def create(event_name: str,
 async def schedule_command(interaction: Interaction,
                            event_name: EventName,
                            location: Location,
+                           description: Optional[Description] = None,
                            image_url: Optional[str] = None,
                            include_exclude: Optional[INCLUDE_EXCLUDE] = None,
                            duration: Optional[Duration] = 0,
@@ -6118,6 +6237,7 @@ async def schedule_command(interaction: Interaction,
                        location=location,
                        scheduler_id=interaction.user.id,
                        image_url=image_url,
+                       description=description,
                        include_exclude=include_exclude or INCLUDE,
                        usernames=users,
                        roles=roles,
@@ -6143,6 +6263,7 @@ async def schedule(event_name: str,
                    voice_channel: Optional[VoiceChannel],
                    scheduler_id: Optional[int] = None,
                    image_url: Optional[str] = None,
+                   description: Optional[str] = None,
                    include_exclude: Optional[INCLUDE_EXCLUDE] = INCLUDE,
                    usernames: Optional[str] = None,
                    roles: Optional[str] or Optional[list[str]] = None,
@@ -6169,6 +6290,8 @@ async def schedule(event_name: str,
         that nobody in particular asked for. A scheduler who can't see the text channel isn't invited.
     image_url: :class:`Optional[str]`
         The URL for the image.
+    description: :class:`Optional[str]`
+        The description for the Discord event, left out if blank.
     include_exclude: :class:`Optional[INCLUDE_EXCLUDE]`
         Whether to include or exclude the usernames/ids/roles.
         Default: INCLUDE
@@ -6199,7 +6322,7 @@ async def schedule(event_name: str,
     Exception: :class:`Exception`
         A string message describing the error.
     """
-    validate_event_options(event_name=event_name, duration=duration, timeout_days=timeout_days)
+    validate_event_options(event_name=event_name, duration=duration, timeout_days=timeout_days, description=description)
     # Location
     if location is None and voice_channel is None and not get_voice_channels(guild):
         logger.info(f"[{event_name}] Scheduling cancelled due to no location and no voice channel in guild")
@@ -6235,6 +6358,7 @@ async def schedule(event_name: str,
                   guild=guild,
                   text_channel=text_channel,
                   image_url=image_url,
+                  description=description,
                   duration=duration,
                   multi_event=multi_event,
                   timeout_at=timeout_at)
@@ -6250,6 +6374,7 @@ async def schedule(event_name: str,
 @client.tree.command(name='edit', description='Edit an existing event.')
 @app_commands.describe(name='Name for the event.')
 @app_commands.describe(location='Voice channel for the event, or type a location such as an address.')
+@app_commands.describe(description=f'Description for the Discord event. Enter "{CLEAR_DESCRIPTION}" to remove it.')
 @app_commands.describe(image_url='URL to an image for the event.')
 @app_commands.describe(duration='Event duration in minutes (0 minutes default, duration calculated based on participant availability).')
 @app_commands.describe(multi_event='Create an event on each date that everyone is available.')
@@ -6257,6 +6382,7 @@ async def schedule(event_name: str,
 async def edit_command(interaction: Interaction,
                        name: Optional[EventName] = None,
                        location: Optional[Location] = None,
+                       description: Optional[Description] = None,
                        image_url: Optional[str] = None,
                        duration: Optional[Duration] = None,
                        multi_event: Optional[bool] = None,
@@ -6284,6 +6410,7 @@ async def edit_command(interaction: Interaction,
                                      name=name,
                                      voice_channel=voice_channel,
                                      location=location,
+                                     description=description,
                                      image_url=image_url,
                                      duration=duration,
                                      multi_event=multi_event,
@@ -6392,6 +6519,7 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
                       guild=guild,
                       text_channel=interaction.channel,
                       image_url=guild_event.cover_image.url if guild_event.cover_image is not None else None,
+                      description=getattr(guild_event, "description", None),
                       scheduler=scheduler,
                       participants=participants,
                       created=True)
