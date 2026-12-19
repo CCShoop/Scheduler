@@ -52,6 +52,11 @@ _topic("scheduling", "Scheduling",
          "Creates the event right away at a time you choose. It takes the same options as /schedule except multi_event and timeout, plus:"
          "\n**start_time:** A time such as 2200, or a full ISO date and time such as 2026-10-04T22:00. A time already past moves to the next day."
          "\n**duration:** The length in minutes, from 1 to 1440. The default is 30."),
+        ("Right-click commands",
+         "Right-click (or long-press) in a text channel and open Apps:"
+         "\n**Schedule with...** on a member invites only you and them."
+         "\n**Schedule as Event Name** or **Schedule as Event Description** on a message uses its text, and invites everyone who can see the channel."
+         "\nEach opens a form; leave Start Time blank to collect availability like /schedule, or enter one to create the event like /create."),
         ("Who gets invited",
          "You're always a participant. Without include_exclude, everyone who can see the text channel is invited."
          "\nBots are only invited if you pick one from the users dropdown. In smaller channels the dropdown doesn't list bots or you."

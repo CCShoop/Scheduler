@@ -4472,6 +4472,126 @@ class ScheduleAgainModal(Modal):
         logger.exception(f"[{self.event_name.value}] Error scheduling again: {error}")
 
 
+class ContextScheduleModal(Modal):
+    """
+    Represents the form a right-click command opens to schedule an event, prefilled from what was right-clicked.
+    A blank start time collects availability like /schedule, and a start time creates the event like /create.
+
+    Attributes
+    ----------
+    text_channel: :class:`TextChannel`
+        The channel the event is scheduled in.
+    usernames: :class:`Optional[str]`
+        The ids of the people to invite besides the scheduler, or None to invite everyone who can see the channel.
+    """
+
+    def __init__(self,
+                 text_channel: TextChannel,
+                 usernames: Optional[str] = None,
+                 name: str = "",
+                 location: str = "",
+                 description: str = "",
+                 *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.text_channel = text_channel
+        self.usernames = usernames
+        self.event_name = TextInput(label="Name",
+                                    default=name[:MAX_EVENT_NAME_LENGTH] or None,
+                                    max_length=MAX_EVENT_NAME_LENGTH)
+        self.event_location = TextInput(label="Location",
+                                        default=location[:MAX_LOCATION_LENGTH] or None,
+                                        placeholder="A voice or stage channel's name, or a place such as an address",
+                                        max_length=MAX_LOCATION_LENGTH)
+        self.event_duration = TextInput(label="Duration (Minutes)",
+                                        placeholder=f"0 to {MAX_EVENT_DURATION}, blank or \"0\" for automatic",
+                                        max_length=len(str(MAX_EVENT_DURATION)),
+                                        required=False)
+        self.event_start_time = TextInput(label="Start Time",
+                                          placeholder="Blank to collect availability, or ISO 8601 or a 24-hour time",
+                                          required=False)
+        self.event_description = TextInput(label="Description",
+                                           style=TextStyle.paragraph,
+                                           default=description[:MAX_DESCRIPTION_LENGTH] or None,
+                                           max_length=MAX_DESCRIPTION_LENGTH,
+                                           required=False)
+        self.add_item(self.event_name)
+        self.add_item(self.event_description)
+        self.add_item(self.event_location)
+        self.add_item(self.event_duration)
+        self.add_item(self.event_start_time)
+
+    async def on_submit(self, interaction: Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        event_name = self.event_name.value.strip()
+        logger.info(f"[{event_name}] Received right-click scheduling request from {interaction.user.name}")
+        try:
+            duration = int(self.event_duration.value or 0)
+            description = self.event_description.value.strip() or None
+            validate_event_options(event_name=event_name, duration=duration, description=description)
+            voice_channel, location = resolve_location(interaction.guild, self.event_location.value)
+            if self.event_start_time.value.strip():
+                # An automatic duration can't be worked out for a set start time
+                await create(event_name=event_name,
+                             guild=interaction.guild,
+                             text_channel=self.text_channel,
+                             voice_channel=voice_channel,
+                             location=location,
+                             start_time=parse_start_time(self.event_start_time.value.strip()),
+                             scheduler_id=interaction.user.id,
+                             description=description,
+                             usernames=self.usernames,
+                             duration=duration or DEFAULT_EVENT_DURATION)
+                content = f"Created {event_name}."
+            else:
+                await schedule(event_name=event_name,
+                               guild=interaction.guild,
+                               text_channel=self.text_channel,
+                               voice_channel=voice_channel,
+                               location=location,
+                               scheduler_id=interaction.user.id,
+                               description=description,
+                               usernames=self.usernames,
+                               duration=duration)
+                content = f"Scheduling started for {event_name}."
+        except Exception as e:
+            logger.error(f"[{event_name}] Failed to schedule from a right-click command: {e}")
+            await interaction.followup.send(content=f"Couldn't schedule {event_name}: {e}", ephemeral=True)
+            return
+        followup = await interaction.followup.send(content=content, silent=True, ephemeral=True)
+        await followup.delete(delay=3)
+
+
+def get_default_location_name(member: Member, guild: Guild) -> str:
+    """The voice or stage channel the member is in, or else the server's first voice channel, as a location to prefill."""
+    voice = getattr(member, "voice", None)
+    if voice is not None and voice.channel is not None and voice.channel.guild.id == guild.id:
+        return voice.channel.name
+    voice_channels = get_voice_channels(guild)
+    return voice_channels[0].name if voice_channels else ""
+
+
+async def open_context_schedule_modal(interaction: Interaction,
+                                      title: str,
+                                      usernames: Optional[str] = None,
+                                      name: str = "",
+                                      description: str = "") -> None:
+    """Opens the form of a right-click scheduling command, if it was used somewhere events can be scheduled."""
+    if interaction.guild is None or not isinstance(interaction.channel, TextChannel):
+        await interaction.response.send_message(content="Events can only be scheduled in a server text channel.", ephemeral=True)
+        return
+    await interaction.response.send_modal(ContextScheduleModal(text_channel=interaction.channel,
+                                                               usernames=usernames,
+                                                               name=name,
+                                                               location=get_default_location_name(interaction.user, interaction.guild),
+                                                               description=description,
+                                                               title=get_limited_text(title, 45)))
+
+
+def get_message_text(message: Message) -> str:
+    """The message's text, without the extra spaces and blank lines that Discord collapses when showing it."""
+    return "\n".join(line.strip() for line in message.content.strip().splitlines() if line.strip())
+
+
 async def respond_if_cancelled(event: Event, interaction: Interaction) -> bool:
     """
     Tells the user the event was cancelled, if it was.
@@ -6908,6 +7028,45 @@ async def attach_command(interaction: Interaction, event: str):
     await attach_guild_event(interaction, guild_event)
     # The event's message in the channel shows it's attached
     await interaction.delete_original_response()
+
+
+@client.tree.context_menu(name='Schedule with...')
+@app_commands.guild_only()
+async def schedule_with_context_menu(interaction: Interaction, member: Member):
+    if is_this_bot(member):
+        await interaction.response.send_message(content="The bot can't take part in events.", ephemeral=True)
+        return
+    if isinstance(interaction.channel, TextChannel) and not can_see_channel(interaction.channel, member):
+        await interaction.response.send_message(content=f"{member.display_name} can't see this channel, so they can't be invited here.",
+                                                ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule with... for {member.name}")
+    # Only them and the scheduler, who is always invited, so no one else when it's themselves
+    usernames = "" if member.id == interaction.user.id else str(member.id)
+    await open_context_schedule_modal(interaction, title=f"Schedule with {member.display_name}", usernames=usernames)
+
+
+@client.tree.context_menu(name='Schedule as Event Name')
+@app_commands.guild_only()
+async def schedule_as_name_context_menu(interaction: Interaction, message: Message):
+    text = get_message_text(message)
+    if not text:
+        await interaction.response.send_message(content="That message has no text to name an event with.", ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule as Event Name")
+    # A name is one line
+    await open_context_schedule_modal(interaction, title="Schedule Event", name=" ".join(text.splitlines()))
+
+
+@client.tree.context_menu(name='Schedule as Event Description')
+@app_commands.guild_only()
+async def schedule_as_description_context_menu(interaction: Interaction, message: Message):
+    text = get_message_text(message)
+    if not text:
+        await interaction.response.send_message(content="That message has no text to describe an event with.", ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule as Event Description")
+    await open_context_schedule_modal(interaction, title="Schedule Event", description=text)
 
 
 @client.tree.command(name='listevents', description='List all events in this server.')

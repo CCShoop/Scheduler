@@ -301,8 +301,12 @@ class TestFullAvailabilityTooShort:
 
 
 def test_every_command_and_option_description_fits_discord(sched):
-    # Discord rejects the whole command sync if any description is over 100 characters
+    # Discord rejects the whole command sync if any description is over 100 characters,
+    # or a right-click command's name, which is all it has, is over 32
     for command in sched.client.tree.get_commands():
+        if isinstance(command, sched.app_commands.ContextMenu):
+            assert len(command.name) <= 32, command.name
+            continue
         assert len(command.description) <= 100, command.name
         for parameter in command.parameters:
             assert len(parameter.description) <= 100, f"{command.name} {parameter.name}"

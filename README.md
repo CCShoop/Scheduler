@@ -164,6 +164,18 @@ Use this command when you already know the time. It takes the same options as `/
 | `start_time` | Yes | A time such as `2200`, or a full ISO date and time such as `2026-10-04T22:00`. |
 | `duration`   | No  | The length in minutes, from 1 to 1440 (24 hours). The default is 30. |
 
+### Right-click commands
+
+You can also start an event from the **Apps** menu you get by right-clicking (or long-pressing, on mobile) in a server text channel:
+
+| Command | Right-click | What it does |
+|---------|-------------|--------------|
+| **Schedule with...** | A member | Invites only you and that member. They need to be able to see the channel. |
+| **Schedule as Event Name** | A message | Uses the message's text, on one line, as the event's name, and invites everyone who can see the channel. |
+| **Schedule as Event Description** | A message | Uses the message's text as the event's description, and invites everyone who can see the channel. |
+
+Each opens a form with the event's **Name**, **Description**, **Location**, **Duration** and **Start Time**, filled in from what you right-clicked. **Location** starts as the voice channel you're in, or the server's first voice channel; type a voice or stage channel's name, or any other place, as with the `location` option. Leave **Start Time** blank to collect availability, as with `/schedule`, or enter one to create the event at that time, as with `/create`. A blank or `0` **Duration** is worked out from everyone's availability, or is 30 minutes when you enter a start time. Text longer than a field allows is cut short.
+
 ### Other commands
 
 | Command         | What it does |
