@@ -72,7 +72,9 @@ def sched(monkeypatch):
     scheduler.participant_lib.users.clear()
     scheduler.announcer_lib.guild_engines.clear()
     scheduler.announcer_lib.channel_engines.clear()
+    scheduler.stage_notification_guilds.clear()
     yield scheduler
+    scheduler.stage_notification_guilds.clear()
     scheduler.client.events.clear()
     scheduler.client.schedule_again_events.clear()
     scheduler.participant_lib.users.clear()

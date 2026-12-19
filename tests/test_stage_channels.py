@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from discord import EntityType
 
 from libs.participant import TimeBlock
-from fakes import FakeScheduledEvent, FakeStageChannel, FakeStageInstance, at, run
+from fakes import FakeGuild, FakeScheduledEvent, FakeStageChannel, FakeStageInstance, at, make_member, run, write_json
 from test_lifecycle import FakeInteraction, fake_event_buttons
 
 
@@ -131,3 +131,90 @@ class TestVoiceChannelPrompt:
         run(prompt.channel_select_callback(FakeInteraction(event.participants[0].member)))
         assert event.voice_channel is stage_channel
         assert event.entity_type == EntityType.stage_instance
+
+
+class TestStageNotifications:
+    def test_off_by_default(self, env):
+        stage_channel = add_stage_channel(env)
+        stage_channel.bot_can_mention_everyone = True
+        event, _ = make_stage_event(env, stage_channel)
+        run(event.start())
+        assert stage_channel.instance.send_start_notification is False
+
+    def test_notifies_when_turned_on(self, env):
+        env.sched.stage_notification_guilds.add(env.guild.id)
+        stage_channel = add_stage_channel(env)
+        stage_channel.bot_can_mention_everyone = True
+        event, _ = make_stage_event(env, stage_channel)
+        run(event.start())
+        assert stage_channel.instance.send_start_notification is True
+
+    def test_opens_without_notifying_when_the_bot_cant_mention_everyone(self, env):
+        # Discord refuses to open the stage at all when asked to notify without the permission
+        env.sched.stage_notification_guilds.add(env.guild.id)
+        stage_channel = add_stage_channel(env)
+        event, scheduled_event = make_stage_event(env, stage_channel)
+        run(event.start())
+        assert stage_channel.instance.scheduled_event_id == scheduled_event.id
+        assert stage_channel.instance.send_start_notification is False
+
+
+class TestStageNotifyCommand:
+    def interaction(self, guild, can_mention_everyone=True):
+        interaction = FakeInteraction(make_member(7, "a"))
+        interaction.user.display_name = "a"
+        interaction.guild = guild
+        if guild is not None:
+            guild.me.guild_permissions = SimpleNamespace(mention_everyone=can_mention_everyone)
+        return interaction
+
+    def test_turns_on_with_public_confirmation(self, env):
+        interaction = self.interaction(env.guild)
+        run(env.sched.stagenotify_command.callback(interaction, True))
+        assert env.guild.id in env.sched.stage_notification_guilds
+        (kind, kwargs), = interaction.responses
+        assert kind == "send_message" and not kwargs.get("ephemeral")
+        assert "turned on" in kwargs["content"] and "permission" not in kwargs["content"]
+
+    def test_warns_when_the_bot_cant_mention_everyone(self, env):
+        interaction = self.interaction(env.guild, can_mention_everyone=False)
+        run(env.sched.stagenotify_command.callback(interaction, True))
+        assert env.guild.id in env.sched.stage_notification_guilds
+        assert "Mention @everyone, @here, and All Roles" in interaction.responses[0][1]["content"]
+
+    def test_turns_off(self, env):
+        env.sched.stage_notification_guilds.add(env.guild.id)
+        interaction = self.interaction(env.guild)
+        run(env.sched.stagenotify_command.callback(interaction, False))
+        assert env.guild.id not in env.sched.stage_notification_guilds
+        assert "turned off" in interaction.responses[0][1]["content"]
+
+    def test_refuses_outside_a_server(self, env):
+        interaction = self.interaction(None)
+        run(env.sched.stagenotify_command.callback(interaction, True))
+        assert interaction.responses[0][1]["ephemeral"]
+        assert env.sched.stage_notification_guilds == set()
+
+
+class TestStageNotifyPersistence:
+    def test_saved_by_guild(self, sched):
+        sched.stage_notification_guilds.add(5)
+        assert sched.client.guild_data == {"5": {"stage_notifications": True}}
+
+    def test_saved_alongside_tts(self, sched):
+        sched.announcer_lib.set_engine(5, "espeak-ng")
+        sched.stage_notification_guilds.add(5)
+        assert sched.client.guild_data == {"5": {"tts_engine": "espeak-ng", "stage_notifications": True}}
+
+    def test_loaded_on_login(self, sched, monkeypatch):
+        monkeypatch.setattr(sched.client, "settings_loaded", False)
+        write_json(sched.guild_persist.filename, {"5": {"stage_notifications": True}, "6": {"stage_notifications": "yes"},
+                                                  "7": {"tts_engine": "espeak-ng"}})
+        sched.load_settings()
+        assert sched.stage_notification_guilds == {5}
+
+    def test_removed_guild_forgets_it(self, sched):
+        guild = FakeGuild()
+        sched.stage_notification_guilds.add(guild.id)
+        run(sched.on_guild_remove(guild))
+        assert sched.stage_notification_guilds == set()

@@ -105,6 +105,8 @@ class FakeGuild:
         # Raised by fetch_member instead of looking the member up, e.g. a Discord outage
         self.fetch_member_error = None
         self.chunked = True
+        # The bot's own member, whose permissions the stage channels decide
+        self.me = make_member(0, "Event Scheduler", bot=True)
 
     async def create_scheduled_event(self, start_time, **kwargs):
         await asyncio.sleep(0.01)
@@ -209,11 +211,17 @@ class FakeStageChannel:
         self.mention = f"<#{channel_id}>"
         self.instance = None
         self.fail_create = fail_create
+        # Whether the bot has Mention Everyone here, which notifying members of an opened stage needs
+        self.bot_can_mention_everyone = False
 
-    async def create_instance(self, topic, scheduled_event, reason=None):
-        if self.fail_create:
+    def permissions_for(self, member):
+        return SimpleNamespace(mention_everyone=self.bot_can_mention_everyone, view_channel=True)
+
+    async def create_instance(self, topic, scheduled_event, send_start_notification=False, reason=None):
+        if self.fail_create or (send_start_notification and not self.bot_can_mention_everyone):
             raise RuntimeError("Missing Permissions")
         self.instance = FakeStageInstance(self, topic, scheduled_event.id)
+        self.instance.send_start_notification = send_start_notification
         scheduled_event.status = EventStatus.active
         return self.instance
 

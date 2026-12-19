@@ -224,6 +224,10 @@ def migrate_legacy_data() -> None:
     logger.info(f"Split {legacy_persist.filename} into the event, user, and guild data files")
 
 
+# Guilds whose stages notify their members when the bot opens them for an event, set with /stagenotify
+stage_notification_guilds: set[int] = set()
+
+
 def load_settings() -> None:
     """
     Loads users' and guilds' saved settings, which don't depend on anything from Discord.
@@ -251,6 +255,8 @@ def load_settings() -> None:
             for text_channel_id, channel_engine in settings.get('channel_tts_engines', {}).items():
                 if channel_engine in announcer_lib.ENGINES:
                     announcer_lib.set_channel_engine(int(guild_id), int(text_channel_id), channel_engine)
+            if settings.get('stage_notifications') is True:
+                stage_notification_guilds.add(int(guild_id))
         except Exception as e:
             logger.error(f"Could not load saved settings of guild {guild_id}: {e}")
     client.settings_loaded = True
@@ -872,6 +878,8 @@ class SchedulerClient(Client):
         for guild_id, overrides in announcer_lib.channel_engines.items():
             data.setdefault(str(guild_id), {})['channel_tts_engines'] = {str(text_channel_id): engine
                                                                          for text_channel_id, engine in overrides.items()}
+        for guild_id in stage_notification_guilds:
+            data.setdefault(str(guild_id), {})['stage_notifications'] = True
         return data
 
     async def setup_hook(self):
@@ -1674,9 +1682,16 @@ class Event:
         if self.voice_channel.instance is not None:
             logger.info(f"[{self}] {self.voice_channel.name} already has a live stage, starting the guild event without one")
             return False
+        # Requesting the notification without Mention Everyone fails to open the stage at all
+        notify = self.guild.id in stage_notification_guilds
+        if notify and not self.voice_channel.permissions_for(self.guild.me).mention_everyone:
+            logger.warning(f"[{self}] Opening the stage without notifying members, "
+                           f"the bot lacks Mention Everyone in {self.voice_channel.name}")
+            notify = False
         try:
             await self.voice_channel.create_instance(topic=self.name[:120],
                                                      scheduled_event=self.scheduled_events[0],
+                                                     send_start_notification=notify,
                                                      reason=reason)
         except Exception as e:
             logger.error(f"[{self}] Failed to open stage, starting the guild event without one: {e}")
@@ -6018,6 +6033,7 @@ async def on_guild_remove(guild: Guild):
             logger.info(f"[{after_buttons.event}] Forgot schedule again buttons of removed guild")
     prune_users()
     announcer_lib.forget_guild(guild.id)
+    stage_notification_guilds.discard(guild.id)
 
 
 @client.event
@@ -6857,6 +6873,30 @@ async def tts_command(interaction: Interaction, engine: str, scope: str = TTS_SC
         content = f"**{name}** turned off voice announcements of events{where} starting and ending."
     else:
         content = f"**{name}** set voice announcements of events{where} starting and ending to **{announcer_lib.get_engine_label(engine)}**."
+    await interaction.response.send_message(content=content)
+
+
+@client.tree.command(name='stagenotify', description='Set whether opening a stage for an event notifies the server.')
+# Discord hides it from members without Manage Server, unless a server's admins allow others under Integrations
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+@app_commands.describe(notify="Whether the server's members are notified when the bot opens a stage for an event.")
+async def stagenotify_command(interaction: Interaction, notify: bool):
+    if interaction.guild is None:
+        await interaction.response.send_message(content="Stage notifications can only be set in a server.", ephemeral=True)
+        return
+    name = interaction.user.display_name
+    if notify:
+        stage_notification_guilds.add(interaction.guild.id)
+        content = f"**{name}** turned on notifying the server's members when the bot opens a stage for an event."
+        # Only a hint, since a stage channel's own permissions can differ from the server's
+        if not interaction.guild.me.guild_permissions.mention_everyone:
+            content += ("\nThe bot needs the **Mention @everyone, @here, and All Roles** permission to notify them."
+                        " Until it has it, stages open without notifying.")
+    else:
+        stage_notification_guilds.discard(interaction.guild.id)
+        content = f"**{name}** turned off notifying the server's members when the bot opens a stage for an event."
+    logger.info(f"[{interaction.guild.name}] {interaction.user.name} turned stage notifications {'on' if notify else 'off'}")
     await interaction.response.send_message(content=content)
 
 

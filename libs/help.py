@@ -25,7 +25,7 @@ _topic("overview", "Event Scheduler Help",
          "Pick a topic with `/help topic:` to read more."
          "\n**Scheduling:** /schedule, /create, and who gets invited."
          "\n**Locations:** voice channels, stage channels, and other places."
-         "\n**Other Commands:** /edit, /attach, /availability, /listevents, /listmyevents, /cutoff, and /tts."
+         "\n**Other Commands:** /edit, /attach, /availability, /listevents, /listmyevents, /cutoff, /tts, and /stagenotify."
          "\n**Availability Buttons:** the buttons on the availability message."
          "\n**Entering Availability:** the Enter Availability form and time formats."
          "\n**Managing Events:** the buttons on a created event, reminders, and Schedule Again."
@@ -73,7 +73,8 @@ _topic("locations", "Locations",
         ("Stage channels",
          "Work like voice channels. When the event starts, the bot opens the stage with the event's name as its topic, and closes it when the event ends."
          "\nIf the stage is already live, or the bot can't open it, the event starts without opening the stage."
-         " Opening and closing stages requires the bot to be a stage moderator in that channel."),
+         " Opening and closing stages requires the bot to be a stage moderator in that channel."
+         "\nTurn on /stagenotify to have Discord notify the server's members when the bot opens a stage."),
         ("Typed locations",
          "**Starts:** At the start time."
          "\n**Ends:** When its duration has passed."
@@ -112,6 +113,10 @@ _topic("commands", "Other Commands",
          "\nThe setting is for the whole server unless you set scope to This channel, which gives events made in this channel their own voice without changing the server's."
          " Pick server's voice with This channel to go back to the server's voice. It needs the Manage Server permission, unless the server's admins allow others in its Integrations settings. The bot posts who changed it in the channel."
          "\nSee the Voice Announcements topic."),
+        ("/stagenotify",
+         "Turn on or off Discord notifying the server's members when the bot opens a stage for an event. It's off until someone turns it on."
+         "\nNotifying also needs the bot to have the Mention @everyone, @here, and All Roles permission in the stage channel; without it, stages open without notifying."
+         " It needs the Manage Server permission, unless the server's admins allow others in its Integrations settings. The bot posts who changed it in the channel."),
         ("/help",
          "Show this help. Pick a topic to read about it.")])
 
