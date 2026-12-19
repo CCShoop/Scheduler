@@ -1125,6 +1125,8 @@ class Event:
         self.created: bool = created
         self.started: bool = started
         self.ended: bool = False
+        # Whether the ended occurrence's guild event was ended in Discord rather than deleted, so its link still shows a card
+        self.guild_event_completed: bool = False
         self.attendee_ids: set[int] = attendee_ids if attendee_ids is not None else set()
         self.attendees_left_at: Optional[datetime] = attendees_left_at
         self.cancelled: bool = False
@@ -1285,7 +1287,8 @@ class Event:
             else:
                 if self.scheduled_events[0].status == EventStatus.cancelled:
                     await self.cancel(reason="Event cancelled manually.")
-                elif self.scheduled_events[0].status == EventStatus.ended:
+                # Unless it's being ended already, since the bot ends its guild event too
+                elif self.scheduled_events[0].status == EventStatus.ended and not self.ended:
                     await self.end(reason="Event ended manually.")
                 else:
                     await self.resubscribe_participants_in_voice_channel()
@@ -1512,7 +1515,10 @@ class Event:
         The link to the current occurrence's guild event, which Discord shows as a card with its details,
         or None while there isn't one to show.
         """
-        if not self.created or self.ended or self.cancelled or not self.scheduled_events:
+        if not self.created or self.cancelled or not self.scheduled_events:
+            return None
+        # A deleted guild event's link shows nothing
+        if self.ended and not self.guild_event_completed:
             return None
         return self.scheduled_events[0].url
 
@@ -1750,11 +1756,11 @@ class Event:
         self.ended = True
         self.announce("ending")
         await self.close_stage(reason)
-        # Delete scheduled event
+        # Ended rather than deleted, so its link keeps showing a card of the ended event
         try:
-            await self.delete_guild_event(self.scheduled_events[0], reason=reason)
+            self.guild_event_completed = await self.complete_guild_event(self.scheduled_events[0], reason=reason)
         except Exception as e:
-            logger.error(f"[{self}] Error in event control end button callback while ending scheduled event: {e}")
+            logger.error(f"[{self}] Error ending its guild event: {e}")
         # Update event buttons message
         self.event_buttons = None
         if self.event_buttons_message is not None:
@@ -1873,6 +1879,7 @@ class Event:
             self.event_buttons = None
             self.started = False
             self.ended = False
+            self.guild_event_completed = False
             self.started_at = None
             await self.update_event_buttons_message()
             logger.info(f"[{self}] Next event starts at {self.start_times[0]}")
@@ -2622,9 +2629,6 @@ class Event:
                 content = self.get_names_string(subscribed_only=True, mention=True)
         else:
             content = ""
-        # The guild event is deleted once the occurrence ends
-        if end_time is not None:
-            return content
         return self.add_guild_event_url(content)
 
     def get_event_buttons_message_embeds(self, end_time: Optional[datetime] = None) -> list[Embed]:
@@ -2647,7 +2651,7 @@ class Event:
             self.duration = end_time - self.current_start_time
         try:
             # The guild event's card shows what the embed would repeat
-            card = end_time is None and self.guild_event_url is not None
+            card = self.guild_event_url is not None
             embeds = [self.get_general_embed(end_time=end_time, card=card)]
         finally:
             self.duration = planned_duration
@@ -3475,6 +3479,36 @@ class Event:
             except Exception as e:
                 logger.warning(f"[{self}] Error removing placeholder guild event description: {e}")
 
+    async def complete_guild_event(self, scheduled_event: ScheduledEvent, reason: str) -> bool:
+        """
+        Ends the current occurrence's guild event in Discord, so that its link keeps showing a card of the ended event.
+        One that can't be ended, such as one that never started in Discord, is deleted instead.
+
+        Returns
+        -------
+        completed: :class:`bool`
+            True if the guild event has ended in Discord, False if it was deleted.
+        """
+        # The guild's copy, since the copy discord.py returned when it was started still says it's scheduled
+        guild_event = self.guild.get_scheduled_event(scheduled_event.id) or scheduled_event
+        # Ended in Discord, or by closing its stage
+        if guild_event.status == EventStatus.ended:
+            return True
+        if guild_event.status == EventStatus.active:
+            try:
+                await guild_event.end(reason=reason)
+                return True
+            except Exception as e:
+                # Closing its stage ends it too, possibly before Discord said so
+                try:
+                    if (await self.guild.fetch_scheduled_event(scheduled_event.id)).status == EventStatus.ended:
+                        return True
+                except Exception:
+                    pass
+                logger.warning(f"[{self}] Could not end its guild event, deleting it instead: {e}")
+        await self.delete_guild_event(scheduled_event, reason=reason)
+        return False
+
     async def delete_guild_event(self, scheduled_event: ScheduledEvent, reason: str) -> None:
         """Deletes one of the event's guild events, remembering that the bot did so that it isn't recreated."""
         self.bot_deleted_guild_event_ids.add(scheduled_event.id)
@@ -3939,7 +3973,7 @@ class Event:
         if event_created and not event_start_times:
             location_key = get_location_key(event_voice_channel, event_location)
             event_scheduled_events = sorted((guild_event for guild_event in event_guild.scheduled_events
-                                             if guild_event.name == event_name and get_location_key(*get_guild_event_location(guild_event)) == location_key),
+                                             if is_open_guild_event(guild_event) and guild_event.name == event_name and get_location_key(*get_guild_event_location(guild_event)) == location_key),
                                             key=lambda guild_event: guild_event.start_time)
             if not event_scheduled_events:
                 raise Exception(f'[{event_name}] No guild events or start times remain, discarding event')
@@ -6601,6 +6635,14 @@ async def edit_command(interaction: Interaction,
 edit_command.autocomplete('location')(location_autocomplete)
 
 
+def is_open_guild_event(guild_event: ScheduledEvent) -> bool:
+    """
+    Indicates whether a guild event is scheduled or happening, rather than over.
+    The bot ends its guild events rather than deleting them, and the guild's copies of ended ones may linger.
+    """
+    return guild_event.status in (EventStatus.scheduled, EventStatus.active)
+
+
 def get_managed_guild_event_ids() -> set[int]:
     """The IDs of the guild events that the bot's events manage."""
     return {scheduled_event.id for event in client.events for scheduled_event in event.scheduled_events}
@@ -6619,7 +6661,8 @@ async def attach_autocomplete(interaction: Interaction, current: str) -> list[ap
     current = current.strip().casefold()
     managed_ids = get_managed_guild_event_ids()
     guild_events = sorted((guild_event for guild_event in interaction.guild.scheduled_events
-                           if guild_event.id not in managed_ids and current in guild_event.name.casefold()),
+                           if is_open_guild_event(guild_event)
+                           and guild_event.id not in managed_ids and current in guild_event.name.casefold()),
                           key=lambda guild_event: guild_event.start_time)
     return [app_commands.Choice(name=get_guild_event_label(guild_event), value=str(guild_event.id))
             for guild_event in guild_events[:25]]
@@ -6684,7 +6727,8 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
     linked = list(zip(event.start_times, event.scheduled_events))
     pending_times = event.start_times[len(event.scheduled_events):]
     new_guild_events = [it_guild_event for it_guild_event in guild.scheduled_events
-                        if it_guild_event.id not in managed_ids
+                        if is_open_guild_event(it_guild_event)
+                        and it_guild_event.id not in managed_ids
                         and it_guild_event.name == guild_event.name
                         and get_location_key(*get_guild_event_location(it_guild_event)) == location_key]
     for new_guild_event in new_guild_events:
@@ -6713,7 +6757,7 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
 async def attach_command(interaction: Interaction, event: str):
     logger.info(f'Received attach command request from {interaction.user.name}')
     guild_event = interaction.guild.get_scheduled_event(int(event)) if event.isdigit() else None
-    if guild_event is None:
+    if guild_event is None or not is_open_guild_event(guild_event):
         await interaction.response.send_message(content="**Pick an event from the suggestions.**", ephemeral=True)
         return
     if guild_event.id in get_managed_guild_event_ids():

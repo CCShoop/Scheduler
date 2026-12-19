@@ -230,7 +230,7 @@ If you're in several events, time taken up by a created event is automatically r
 
 ## Managing a scheduled event
 
-After the event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card with its name, time, location, description and image, and an **Interested** button. The bot's 15-minute reminder links it too. When the event is rescheduled, the link changes to the new Discord event. The message also has these buttons:
+After the event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card with its name, time, location, description and image, and an **Interested** button. The bot's 15-minute reminder links it too. When the event is rescheduled, the link changes to the new Discord event. When it ends, the bot ends the Discord event rather than deleting it, so the message keeps the card, which then shows the event as ended. The message also has these buttons:
 
 | Button | What it does |
 |--------|--------------|

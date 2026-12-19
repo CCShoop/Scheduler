@@ -737,6 +737,17 @@ class TestPersistence:
         assert loaded.start_times == [at(2, 20)]
         assert env.text_channel.sent == []
 
+    def test_doesnt_attach_to_matching_guild_events_that_are_over(self, env, monkeypatch):
+        # The bot ends its guild events rather than deleting them, and the guild's copies may linger
+        a = env.make_participant("a")
+        event = env.make_event([a], created=True, start_times=[at(1, 20)],
+                               scheduled_events=[FakeScheduledEvent(at(1, 20))])
+        data = self.save_data(env, event)
+        env.guild.created = [FakeScheduledEvent(at(2, 20), status=status, name=event.name, channel=env.voice_channel)
+                             for status in (EventStatus.ended, EventStatus.cancelled)]
+        with pytest.raises(Exception, match="discarding event"):
+            self.load(env, monkeypatch, data)
+
     def test_duplicate_name_is_rejected(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")])
         with pytest.raises(Exception, match="already in use"):

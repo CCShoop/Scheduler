@@ -100,7 +100,7 @@ class TestStartAndEnd:
         instance = stage_channel.instance
         run(event.end())
         assert instance.deleted
-        assert scheduled_event.deleted
+        assert scheduled_event.status.name == "completed" and not scheduled_event.deleted
 
     def test_end_leaves_other_stages_open(self, env):
         stage_channel = add_stage_channel(env)

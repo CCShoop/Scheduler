@@ -177,7 +177,7 @@ _topic("availability", "Entering Availability",
 
 _topic("managing", "Managing Events",
        "Once an event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card,"
-       " and these buttons. It mentions participants 15 minutes before the event starts.",
+       " and these buttons. The card stays on the message once the event ends. It mentions participants 15 minutes before the event starts.",
        Color.magenta(),
        [("Start Event / End Event",
          "Starts the event, then changes to an End button. It can be pressed from 15 minutes before the start time."

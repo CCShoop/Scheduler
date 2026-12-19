@@ -84,6 +84,12 @@ class FakeScheduledEvent:
             raise ValueError("This scheduled event is already running.")
         self.status = EventStatus.active
 
+    async def end(self, reason=None):
+        # Like discord.py, which raises for guild events it doesn't know to be active
+        if self.status is not EventStatus.active:
+            raise ValueError("This scheduled event is not active.")
+        self.status = EventStatus.ended
+
     def __repr__(self):
         return f"FakeScheduledEvent({self.start_time:%m/%d %H:%M})"
 
@@ -123,6 +129,12 @@ class FakeGuild:
 
     def get_scheduled_event(self, scheduled_event_id):
         return next((se for se in self.created if se.id == scheduled_event_id and not se.deleted), None)
+
+    async def fetch_scheduled_event(self, scheduled_event_id):
+        scheduled_event = self.get_scheduled_event(scheduled_event_id)
+        if scheduled_event is None:
+            raise NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Guild Scheduled Event")
+        return scheduled_event
 
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)

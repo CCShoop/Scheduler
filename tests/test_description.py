@@ -38,11 +38,18 @@ class TestGuildEventLink:
         assert event.guild_event_url is None
         assert "discord.com/events" not in event.get_event_buttons_message_content()
 
-    def test_no_link_once_ended(self, env):
+    def test_no_link_once_ended_if_its_guild_event_was_deleted(self, env):
         event, _ = make_created_event(env)
-        assert "discord.com/events" not in event.get_event_buttons_message_content(end_time=at(1, 22))
         event.ended = True
         assert event.guild_event_url is None
+        assert "discord.com/events" not in event.get_event_buttons_message_content(end_time=at(1, 22))
+
+    def test_link_once_ended_if_its_guild_event_was_ended(self, env):
+        event, (scheduled_event,) = make_created_event(env)
+        event.ended = True
+        event.guild_event_completed = True
+        assert event.guild_event_url == scheduled_event.url
+        assert event.get_event_buttons_message_content(end_time=at(1, 22)).endswith(scheduled_event.url)
 
     def test_no_link_once_cancelled(self, env):
         event, _ = make_created_event(env)
@@ -79,14 +86,26 @@ class TestSlimEmbed:
         (embed,) = event.get_event_buttons_message_embeds()
         assert field_names(embed) == ["Duration", "Multi Event", "Occurrences"]
 
-    def test_ended_event_has_the_full_embed(self, env):
+    def test_ended_event_has_the_full_embed_if_its_guild_event_was_deleted(self, env):
         event, _ = make_created_event(env, image_url="https://x/a.png")
         event.started = True
         event.started_at = at(1, 20)
+        event.ended = True
         (embed,) = event.get_event_buttons_message_embeds(end_time=at(1, 22))
         assert embed.title == event.name
         assert embed.thumbnail.url == "https://x/a.png"
         assert "Location" in field_names(embed)
+
+    def test_ended_event_leaves_out_what_the_card_shows(self, env):
+        event, _ = make_created_event(env, image_url="https://x/a.png")
+        event.started = True
+        event.started_at = at(1, 20)
+        event.ended = True
+        event.guild_event_completed = True
+        (embed,) = event.get_event_buttons_message_embeds(end_time=at(1, 22))
+        assert embed.title is None and embed.thumbnail.url is None
+        assert "Location" not in field_names(embed)
+        assert "Ended" in field_names(embed)
 
     def test_uncreated_event_has_the_full_embed(self, env):
         event = env.make_event([env.make_participant("a")])
