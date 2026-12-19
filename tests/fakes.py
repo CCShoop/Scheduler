@@ -32,6 +32,8 @@ class FakeScheduledEvent:
         # Arguments the guild event was created with, and each edit's arguments
         self.kwargs = kwargs
         self.edits = []
+        # Users marked interested, listed by users()
+        self.interested = []
 
     @property
     def name(self):
@@ -65,6 +67,10 @@ class FakeScheduledEvent:
     @property
     def cover_image(self):
         return self.kwargs.get("cover_image")
+
+    async def users(self, limit=None):
+        for user in self.interested:
+            yield user
 
     async def delete(self, reason=None):
         self.deleted = True

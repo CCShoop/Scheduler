@@ -822,6 +822,8 @@ class SchedulerClient(Client):
                             raise Exception('Failed to create event object')
                         client.events.append(event)
                         logger.info(f'[{event}] event loaded and added to client event list')
+                        # People who became interested in its guild events while the bot was offline
+                        await event.add_interested_users()
                     except Exception as e:
                         logger.error(f"[{event_data.get('name')}] Could not add event to client event list: {e}")
                         continue
@@ -2171,6 +2173,119 @@ class Event:
             member = self.guild.get_member(user.id)
             participant = Participant(member=member)
             self.participants.append(participant)
+
+    async def add_interested_user(self, user: User, resubscribe: bool = True, update_message: bool = True) -> bool:
+        """
+        Adds someone who marked themselves interested in one of the event's guild events as a participant,
+        if they can see the event's text channel and, unless it's at an external location, its voice channel.
+        Bots are never added. Joiners have answered, like attached events' participants, since the event's time is already set.
+
+        Arguments
+        ---------
+        user: :class:`User` or :class:`Member`
+            The interested user.
+        resubscribe: :class:`bool`
+            Whether interest resubscribes them if they're an unsubscribed participant.
+            Off when syncing interest that may predate their unsubscribing.
+        update_message: :class:`bool`
+            Whether to update the event buttons message when they're added or resubscribed.
+
+        Returns
+        -------
+        True:
+            If they were added or resubscribed.
+        """
+        if user.bot:
+            return False
+        participant = next((participant for participant in self.participants if participant.member.id == user.id), None)
+        if participant is not None:
+            if participant.subscribed or not resubscribe:
+                return False
+            participant.subscribed = True
+            logger.info(f"[{self}] {participant.member.name} resubscribed by marking themselves interested")
+        else:
+            try:
+                member = await find_member(self.guild, user.id)
+            except NotFound:
+                return False
+            if not can_see_channel(self.text_channel, member):
+                return False
+            if not self.is_external and self.voice_channel is not None \
+                    and not self.voice_channel.permissions_for(member).view_channel:
+                return False
+            self.participants.append(Participant(member=member, answered=True))
+            logger.info(f"[{self}] {member.name} joined by marking themselves interested")
+        if update_message:
+            await self.update_event_buttons_message()
+        return True
+
+    async def add_interested_users(self) -> bool:
+        """
+        Adds everyone interested in the event's guild events as participants, e.g. those who became interested
+        while the bot was offline. Unsubscribed participants stay unsubscribed. Doesn't update the event's messages.
+
+        Returns
+        -------
+        True:
+            If anyone was added.
+        """
+        added = False
+        for scheduled_event in list(self.scheduled_events):
+            try:
+                async for user in scheduled_event.users(limit=None):
+                    if await self.add_interested_user(user, resubscribe=False, update_message=False):
+                        added = True
+            except Exception as e:
+                logger.warning(f"[{self}] Could not get the interested users of guild event {scheduled_event.id}: {e}")
+        return added
+
+    async def is_interested_in_another_date(self, user: User, guild_event_id: int) -> bool:
+        """
+        Indicates whether the user is interested in any of the event's guild events other than the one given.
+        A guild event whose interested users can't be listed counts as one they're interested in,
+        so that nobody is unsubscribed without it being certain they've lost interest.
+        """
+        for scheduled_event in list(self.scheduled_events):
+            if scheduled_event.id == guild_event_id:
+                continue
+            try:
+                async for interested_user in scheduled_event.users(limit=None):
+                    if interested_user.id == user.id:
+                        return True
+            except Exception as e:
+                logger.warning(f"[{self}] Could not get the interested users of guild event {scheduled_event.id}: {e}")
+                return True
+        return False
+
+    async def unsubscribe_uninterested_user(self, user: User, guild_event_id: int) -> bool:
+        """
+        Unsubscribes a participant who unmarked themselves as interested in one of the event's guild events,
+        unless they're still interested in another of its dates, or they're in the voice channel during the event,
+        which would resubscribe them right away.
+
+        Arguments
+        ---------
+        user: :class:`User` or :class:`Member`
+            The user who is no longer interested.
+        guild_event_id: :class:`int`
+            The ID of the guild event they're no longer interested in.
+
+        Returns
+        -------
+        True:
+            If they were unsubscribed.
+        """
+        participant = next((participant for participant in self.participants if participant.member.id == user.id), None)
+        if participant is None or not participant.subscribed or self.in_voice_channel_during_event(participant):
+            return False
+        if await self.is_interested_in_another_date(user, guild_event_id):
+            logger.info(f"[{self}] {participant.member.name} unmarked a date as interested, but is still interested in another")
+            return False
+        participant.subscribed = False
+        logger.info(f"[{self}] {participant.member.name} unsubscribed by unmarking themselves as interested")
+        if not await self.cancel_if_everyone_unsubscribed():
+            await self.update_event_buttons_message()
+        return True
 
     def is_participant(self, user: User) -> bool:
         """Indicates whether the user is a participant of the event."""
@@ -5940,6 +6055,24 @@ async def on_scheduled_event_update(before: ScheduledEvent, after: ScheduledEven
 
 
 @client.event
+async def on_scheduled_event_user_add(guild_event: ScheduledEvent, user: User):
+    # Marking a bot event's guild event as interested joins the event, for those who can see its channels
+    for event in client.events:
+        if any(scheduled_event.id == guild_event.id for scheduled_event in event.scheduled_events):
+            await event.add_interested_user(user)
+            return
+
+
+@client.event
+async def on_scheduled_event_user_remove(guild_event: ScheduledEvent, user: User):
+    # Unmarking a bot event's guild event as interested unsubscribes from the event
+    for event in client.events:
+        if any(scheduled_event.id == guild_event.id for scheduled_event in event.scheduled_events):
+            await event.unsubscribe_uninterested_user(user, guild_event.id)
+            return
+
+
+@client.event
 async def on_scheduled_event_delete(guild_event: ScheduledEvent):
     # The bot manages its events' guild events, so ones deleted in Discord are recreated
     for event in client.events:
@@ -6548,6 +6681,8 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
     event.start_times = linked_times + [start_time for start_time in pending_times if start_time not in linked_times]
     event.scheduled_events = [scheduled_event for _, scheduled_event in linked]
     logger.info(f"[{event}] {interaction.user.name} attached {len(new_guild_events)} guild event(s)")
+    # People already interested in the attached guild events
+    await event.add_interested_users()
 
     availability_states = get_availability_states()
     remove_times_from_availabilities_for_events()
