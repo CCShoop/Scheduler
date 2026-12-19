@@ -162,7 +162,7 @@ Use this command when you already know the time. It takes the same options as `/
 | Command         | What it does |
 |-----------------|--------------|
 | `/edit`         | Change an event in the current channel. You can change its name, location, description, image, duration, multi-event setting, or timeout. Enter `none` as the description to remove it. If the channel has more than one event, pick one from a dropdown. A created event's duration can be lengthened up to the end of its participants' common availability, the start of another event they're in, and the start of the next event in the same voice channel, and the bot tells you if it was cut short. Only the event's participants can edit it; anyone else who can see its channel is offered to join it first. The bot manages its Discord events, so changes made to them in Discord (other than starting, ending, or cancelling) are undone and deleted ones are recreated; use `/edit` instead. |
-| `/attach`       | Have the bot manage a Discord event that was created outside the bot. The `event` option suggests the server's events the bot isn't managing yet. Other events with the same name and location are added as more occurrences of it. If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant. |
+| `/attach`       | Have the bot manage a Discord event that was created outside the bot. The `event` option suggests the server's events the bot isn't managing yet. Other events with the same name and location are added as more occurrences of it. If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant. Anyone already marked [Interested](#interested) in the attached Discord events who can see the channel joins too. |
 | `/availability` | Show everyone's availability for an event in the current channel. |
 | `/listevents`   | List every event the bot is managing in this server, in channels you can see. |
 | `/listmyevents` | List every event you're a participant in. |
@@ -243,6 +243,16 @@ After the event is created, the bot posts a message with a link to the Discord e
 The bot mentions participants 15 minutes before the event starts.
 
 If an event hasn't started by an hour after its scheduled end time, the bot cancels it. For a multi-event, only that occurrence is cancelled and the rest stay scheduled.
+
+### Interested
+
+Clicking **Interested** on the Discord event's card is another way to join it:
+
+- If you aren't a participant, you're added as one, as long as you can see the event's text channel and, for an event in a voice or stage channel, that channel too. Since the time is already set, you aren't asked for availability.
+- If you're a participant who unsubscribed, you're resubscribed.
+- Clicking **Interested** again to take it back unsubscribes you, unless you're still interested in another of the event's dates, or you're in its voice channel while it's running. If the bot can't check the other dates with Discord, it leaves you subscribed.
+
+People who clicked **Interested** while the bot was offline, or before an event was [attached](#other-commands), are added when the bot starts or the event is attached. That catch-up only adds people: it doesn't resubscribe anyone who unsubscribed with the button, or unsubscribe anyone who took back their interest while the bot was offline. Bots are never added.
 
 ### Schedule Again
 

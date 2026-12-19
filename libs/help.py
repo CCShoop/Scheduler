@@ -95,7 +95,8 @@ _topic("commands", "Other Commands",
         ("/attach",
          "Have the bot manage a Discord event that was created outside the bot. The event option suggests the server's events the bot isn't managing yet."
          "\nOther events with the same name and location are added as more occurrences of it."
-         " If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant."),
+         " If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant."
+         "\nAnyone already marked Interested in the attached Discord events who can see the channel joins too."),
         ("/availability",
          "Show everyone's availability for an event in the current channel."),
         ("/listevents",
@@ -193,6 +194,9 @@ _topic("managing", "Managing Events",
          "\nJoining the voice channel while the event is running resubscribes you, so you can't unsubscribe while you're in it."),
         ("Reschedule Event",
          "Starts collecting availability again with the same participants."),
+        ("Interested",
+         "Clicking Interested on the Discord event's card adds you as a participant, if you can see its text channel and voice channel, or resubscribes you."
+         "\nTaking it back unsubscribes you, unless you're still interested in another of its dates, or you're in its voice channel while it's running."),
         ("Cancel Event",
          "Cancels the event."),
         ("Events that never start",
