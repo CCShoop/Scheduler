@@ -100,7 +100,7 @@ def env(sched, monkeypatch):
     monkeypatch.setattr(sched.Event, "delete_availability_message", noop)
 
     guild = FakeGuild()
-    text_channel = FakeTextChannel()
+    text_channel = FakeTextChannel(guild=guild)
     voice_channel = FakeVoiceChannel()
     guild.channels = {text_channel.id: text_channel, voice_channel.id: voice_channel}
     guild.voice_channels = [voice_channel]

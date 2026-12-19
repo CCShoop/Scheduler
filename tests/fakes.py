@@ -113,6 +113,8 @@ class FakeGuild:
         self.chunked = True
         # The bot's own member, whose permissions the stage channels decide
         self.me = make_member(0, "Event Scheduler", bot=True)
+        # Threads started in the guild's text channels, by id
+        self.threads = {}
 
     async def create_scheduled_event(self, start_time, **kwargs):
         await asyncio.sleep(0.01)
@@ -142,6 +144,17 @@ class FakeGuild:
     def get_member(self, member_id):
         return self.members.get(member_id)
 
+    def get_thread(self, thread_id):
+        # Like discord.py, whose cache drops archived threads
+        thread = self.threads.get(thread_id)
+        return thread if thread is not None and not thread.archived and not thread.deleted else None
+
+    async def fetch_channel(self, channel_id):
+        thread = self.threads.get(channel_id)
+        if thread is None or thread.deleted:
+            raise NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+        return thread
+
     async def fetch_member(self, member_id):
         if self.fetch_member_error is not None:
             raise self.fetch_member_error
@@ -159,6 +172,7 @@ class FakeSentMessage:
         self.kwargs = kwargs
         self.edits = []
         self.deleted = False
+        self.pinned = False
 
     async def delete(self, delay=None):
         self.deleted = True
@@ -168,7 +182,7 @@ class FakeSentMessage:
         return self
 
     async def pin(self):
-        pass
+        self.pinned = True
 
     async def unpin(self):
         pass
@@ -178,14 +192,52 @@ class UnknownMessage(NotFound, LookupError):
     """Raised like discord.py's NotFound for a message that doesn't exist."""
 
 
+class FakeThread:
+    def __init__(self, channel, name):
+        self.id = next_id()
+        self.parent = channel
+        self.name = name
+        self.archived = False
+        self.deleted = False
+        self.edits = []
+        # Raised by edit instead of editing, e.g. missing permissions
+        self.edit_error = None
+
+    async def edit(self, reason=None, **kwargs):
+        if self.edit_error is not None:
+            raise self.edit_error
+        self.edits.append(kwargs)
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+        return self
+
+
 class FakeTextChannel:
-    def __init__(self, channel_id=1):
+    def __init__(self, channel_id=1, guild=None):
         self.id = channel_id
         self.members = []
         self.name = "scheduling"
         self.mention = f"<#{channel_id}>"
         self.sent = []
         self.messages = {}
+        # The guild whose thread list started threads are added to
+        self.guild = guild
+        self.threads = []
+        # Whether the bot has Create Public Threads here
+        self.bot_can_create_threads = True
+        # Raised by create_thread instead of starting one
+        self.create_thread_error = None
+
+    async def create_thread(self, name, type=None, auto_archive_duration=None, reason=None):
+        if self.create_thread_error is not None:
+            raise self.create_thread_error
+        thread = FakeThread(self, name)
+        thread.type = type
+        thread.auto_archive_duration = auto_archive_duration
+        self.threads.append(thread)
+        if self.guild is not None:
+            self.guild.threads[thread.id] = thread
+        return thread
 
     async def send(self, **kwargs):
         self.sent.append(kwargs)
@@ -194,7 +246,7 @@ class FakeTextChannel:
         return message
 
     def permissions_for(self, member):
-        return SimpleNamespace(view_channel=member in self.members)
+        return SimpleNamespace(view_channel=member in self.members, create_public_threads=self.bot_can_create_threads)
 
     async def fetch_message(self, message_id):
         if message_id not in self.messages or self.messages[message_id].deleted:

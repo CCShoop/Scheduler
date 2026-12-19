@@ -20,6 +20,8 @@ class FakeMessage:
     def __init__(self):
         self.deleted = False
         self.edits = []
+        # Pinned by an older version of the bot
+        self.pinned = False
         self.unpinned = False
 
     async def delete(self, delay=None):
@@ -236,13 +238,21 @@ class TestEnd:
         assert not event.started and not event.ended
         assert event in env.sched.client.events
 
-    def test_edits_and_unpins_event_buttons_message(self, env):
+    def test_unpins_event_buttons_message_pinned_by_an_older_version(self, env):
+        event, _ = make_created_event(env, started=True)
+        message = FakeMessage()
+        message.pinned = True
+        event.event_buttons_message = message
+        run(event.end())
+        assert message.unpinned
+
+    def test_edits_event_buttons_message(self, env):
         event, _ = make_created_event(env, days=(1, 2), started=True)
         message = FakeMessage()
         event.event_buttons_message = message
         event.start_times[0] = env.sched.now() - timedelta(minutes=45)
         run(event.end())
-        assert message.unpinned
+        assert not message.unpinned
         # More occurrences remain, so no Schedule Again buttons
         assert message.edits[0]["view"] is None
         assert message.edits[0]["embeds"]

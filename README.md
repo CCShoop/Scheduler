@@ -34,6 +34,7 @@ A Discord bot that finds a time that works for everyone and turns it into a Disc
    - Create Events and Manage Events
    - Connect and Speak, for [voice announcements](#voice-announcements)
    - Set Voice Channel Status, to show a running event's name on its [voice channel](#locations)
+   - Create Public Threads, for each event's [discussion thread](#using-the-bot)
    - Mention @everyone, @here, and All Roles, only if you'll turn on [`/stagenotify`](#other-commands)
 5. Open the generated URL and add the bot to your server.
 
@@ -108,6 +109,8 @@ To stop the bot, press `Ctrl+C` or send it `SIGTERM`. Before it exits, it saves 
 ## Using the bot
 
 Run all commands in a server text channel. The bot posts event messages in the channel where you run the command.
+
+Each event also gets a discussion thread in that channel, named after the event and linked from its messages under **Discussion**. It's started with the event's first message and lasts the whole event, through rescheduling and every date of a multi-event. Renaming the event with `/edit` renames it. Once the event is over, whether it ended or was cancelled, the bot archives the thread; posting in it reopens it. If the thread is deleted, the bot starts a new one the next time it posts a new message for the event. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, events have no thread. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
 
 ### `/schedule`: find a time that works for everyone
 
