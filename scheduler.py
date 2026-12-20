@@ -175,6 +175,9 @@ def clean_up_images() -> None:
     and are older than IMAGE_CLEANUP_MIN_AGE.
     """
     global images_cleaned_up_at
+    # Saved events still loading would look like they have no image
+    if not client.events_loaded:
+        return
     current_time = datetime.now().astimezone()
     if images_cleaned_up_at is not None and current_time - images_cleaned_up_at < IMAGE_CLEANUP_INTERVAL:
         return
@@ -972,6 +975,8 @@ async def disable_and_close():
 
 # Held by each update pass and by shutdown, so shutdown waits for a pass in progress
 update_lock = asyncio.Lock()
+# Held while the bot loads its saved data and starts up, which on_ready can be called for again
+startup_lock = asyncio.Lock()
 
 signal.signal(signal.SIGINT, handle_signal)
 signal.signal(signal.SIGTERM, handle_signal)
@@ -4871,9 +4876,9 @@ def get_message_text(message: Message) -> str:
 
 async def respond_if_cancelled(event: Event, interaction: Interaction) -> bool:
     """
-    Tells the user the event was cancelled, if it was.
-    A cancelled event's buttons and modals can still be used while its message deletion reaches Discord,
-    and their callbacks would otherwise add the event back to the client events list.
+    Tells the user the event was cancelled, or is over, if it is.
+    A finished event's buttons and modals can still be used while the change to its messages reaches Discord,
+    and acting on them would bring a finished event back.
 
     Arguments
     ---------
@@ -4885,12 +4890,16 @@ async def respond_if_cancelled(event: Event, interaction: Interaction) -> bool:
     Returns
     -------
     cancelled: :class:`bool`
-        True if the event was cancelled and the interaction has been responded to.
+        True if the event was cancelled or is over, and the interaction has been responded to.
     """
-    if not event.cancelled:
-        return False
-    await interaction.response.send_message(content=f"{event} has been cancelled.", ephemeral=True)
-    return True
+    if event.cancelled:
+        await interaction.response.send_message(content=f"{event} has been cancelled.", ephemeral=True)
+        return True
+    # Ended, forgotten or discarded
+    if event not in client.events:
+        await interaction.response.send_message(content=f"{event} is over.", ephemeral=True)
+        return True
+    return False
 
 
 async def respond_if_refused(event: Event,
@@ -5169,8 +5178,6 @@ class AvailabilityButtons(LayoutView):
         async def respond_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.respond_label, lambda: not self.event.created):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             am_title = f'Availability for {self.event}'
             if len(am_title) >= 45:
                 am_title = f"{am_title[:41]}..."
@@ -5199,8 +5206,6 @@ class AvailabilityButtons(LayoutView):
         async def full_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.full_label, lambda: not self.event.created):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             participant = self.event.get_participant(interaction.user.id)
             if participant is None:
@@ -5255,8 +5260,6 @@ class AvailabilityButtons(LayoutView):
         async def reuse_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.reuse_label, lambda: not self.event.created):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             participant = self.event.get_participant(interaction.user.id)
             if participant is None:
@@ -5311,8 +5314,6 @@ class AvailabilityButtons(LayoutView):
         async def unsub_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.unsub_label, lambda: not self.event.created):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             participant = self.event.get_participant(interaction.user.id)
             if participant.subscribed:
@@ -5341,8 +5342,6 @@ class AvailabilityButtons(LayoutView):
         async def cancel_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             title = f"Cancel {self.event.get_limited_name(38)}"
             await interaction.response.send_modal(CancelModal(event=self.event,
                                                               title=title))
@@ -5405,8 +5404,6 @@ class EventButtons(View):
         async def end_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.end_label, lambda: self.event.started):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             self.remove_item(self.start_end_button)
             self.remove_item(self.end_and_forget_button)
@@ -5417,8 +5414,6 @@ class EventButtons(View):
         async def start_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.start_label, lambda: self.event.created and not self.event.started):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             # Refusals are the response rather than a followup, so the press can still open a modal
             if self.event.voice_channel_missing:
                 await interaction.response.send_message(content=f"{self.event}'s voice channel was deleted, choose a new one before starting it.",
@@ -5467,8 +5462,6 @@ class EventButtons(View):
         async def end_and_forget_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.end_and_forget_label, lambda: self.event.started):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             self.remove_item(self.start_end_button)
             self.remove_item(self.end_and_forget_button)
@@ -5492,8 +5485,6 @@ class EventButtons(View):
         async def unsubscribe_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.unsubscribe_label, lambda: self.event.created):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             participant = self.event.get_participant(interaction.user.id)
             if participant.subscribed:
@@ -5530,8 +5521,6 @@ class EventButtons(View):
         async def reschedule_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.reschedule_label, lambda: self.event.created and not self.event.started):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             await interaction.response.defer(ephemeral=True)
             logger.info(f'[{self.event}] {interaction.user} rescheduled by button press')
             for participant in self.event.participants:
@@ -5559,8 +5548,6 @@ class EventButtons(View):
         async def cancel_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction):
                 return
-            if self.event not in client.events:
-                client.events.append(self.event)
             title = f"Cancel {self.event}"
             if len(title) >= 38:
                 title = f"{title[:34]}..."
@@ -6583,6 +6570,35 @@ async def get_participants_and_scheduler(event_name: str,
     return participants, scheduler
 
 
+async def edit_guild_events(event: Event, what: str, get_changes: Callable[[datetime], dict]) -> str:
+    """
+    Makes an /edit change to each of a created event's guild events, carrying on past ones that can't be changed,
+    e.g. one that just ended, so the rest of the edit still happens.
+
+    Arguments
+    ---------
+    what: :class:`str`
+        What's changed, for the note.
+    get_changes: :class:`Callable[[datetime], dict]`
+        The changes to make to the guild event of a start time.
+
+    Returns
+    -------
+    note: :class:`str`
+        A note for the edit's reply if a guild event couldn't be changed, empty otherwise.
+    """
+    if not event.created:
+        return ""
+    failed = False
+    for scheduled_event, start_time in zip(list(event.scheduled_events), list(event.current_start_times)):
+        try:
+            event.remember_guild_event(await scheduled_event.edit(**get_changes(start_time)))
+        except Exception as e:
+            logger.error(f"[{event}] Error changing the {what} of guild event {scheduled_event.id}: {e}")
+            failed = True
+    return f"\nThe Discord event couldn't be updated, so it may still show the old {what}." if failed else ""
+
+
 async def edit_event(event: Event,
                      name: Optional[str] = None,
                      voice_channel: Optional[VoiceChannel] = None,
@@ -6615,13 +6631,11 @@ async def edit_event(event: Event,
                         other_event.restore_availabilities(event)
                 event.name = name
                 remove_times_from_availabilities_for_events()
-                if event.created:
-                    for scheduled_event in event.scheduled_events:
-                        await scheduled_event.edit(name=event.name)
+                note = await edit_guild_events(event, "name", lambda start_time: {"name": event.name})
                 if event.started:
                     await event.update_voice_channel_status("Event renamed with /edit.")
                 embed.add_field(name="Name",
-                                value=f"{old_name[:20]} -> {event.get_limited_name(20)}",
+                                value=f"{old_name[:20]} -> {event.get_limited_name(20)}{note}",
                                 inline=False)
         # Location: an external location takes priority over a voice channel
         if location is not None or voice_channel is not None:
@@ -6638,13 +6652,12 @@ async def edit_event(event: Event,
             else:
                 event.location = location or None
                 event.voice_channel = voice_channel if event.location is None else None
-                if event.created:
-                    for scheduled_event, start_time in zip(event.scheduled_events, event.current_start_times):
-                        await scheduled_event.edit(entity_type=event.entity_type, **event.get_location_kwargs(start_time))
+                note = await edit_guild_events(event, "location", lambda start_time: {"entity_type": event.entity_type,
+                                                                                       **event.get_location_kwargs(start_time)})
                 if event.started:
                     await event.update_voice_channel_status("Event moved with /edit.")
                 embed.add_field(name="Location",
-                                value=f"{old_location} -> {event.location_string}",
+                                value=f"{old_location} -> {event.location_string}{note}",
                                 inline=False)
         # Description, CLEAR_DESCRIPTION or a blank one removes it
         if description is not None:
@@ -6658,11 +6671,9 @@ async def edit_event(event: Event,
                                 inline=False)
             else:
                 event.description = new_description
-                if event.created:
-                    for scheduled_event in event.scheduled_events:
-                        event.remember_guild_event(await scheduled_event.edit(description=event.description))
+                note = await edit_guild_events(event, "description", lambda start_time: {"description": event.description})
                 embed.add_field(name="Description",
-                                value="Removed" if event.description is None else event.description,
+                                value=("Removed" if event.description is None else event.description) + note,
                                 inline=False)
         # Image URL
         if image_url is not None:
@@ -6678,11 +6689,11 @@ async def edit_event(event: Event,
                     # Clears image_url if the image can't be downloaded
                     await event.save_image_to_file()
                 if event.image_url:
+                    note = ""
                     if event.has_image_saved:
-                        for scheduled_event in event.scheduled_events:
-                            event.remember_guild_event(await scheduled_event.edit(image=event.get_image()))
+                        note = await edit_guild_events(event, "image", lambda start_time: {"image": event.get_image()})
                     embed.add_field(name="Image",
-                                    value=f"{old_image_url} -> {event.image_url}",
+                                    value=f"{old_image_url} -> {event.image_url}{note}",
                                     inline=False)
                 else:
                     event.image_url = old_image_url
@@ -6811,11 +6822,14 @@ async def edit_event(event: Event,
 async def on_ready():
     await client.change_presence(activity=Activity(type=ActivityType.watching, state="Loading", name="a loading screen"), status=Status.offline)
     logger.info('Connected to Discord')
-    await client.retrieve_events()
-    if not client.server_is_running:
-        await client.start_server()
-    if not update.is_running():
-        update.start()
+    # Discord reconnecting during loading calls this again, which waits for the loading to finish
+    # instead of starting the update loop on part of the events
+    async with startup_lock:
+        await client.retrieve_events()
+        if not client.server_is_running:
+            await client.start_server()
+        if not update.is_running():
+            update.start()
     logger.info('Ready!')
     await client.change_presence(activity=Activity(type=ActivityType.watching, state="Online", name="for event scheduling commands"), status=Status.online)
 

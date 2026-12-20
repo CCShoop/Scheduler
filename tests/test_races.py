@@ -1,6 +1,7 @@
 '''Things that happen at the same time, such as two people pressing buttons at once, or Discord reporting changes mid-update.'''
 
 import asyncio
+from types import SimpleNamespace
 
 from fakes import at, run
 from test_lifecycle import FakeInteraction, make_created_event
@@ -291,3 +292,78 @@ class TestLoopsOverEvents:
         monkeypatch.setattr(env.sched.Event, "shares_voice_channel", lambda self, other: True)
         run(event.end())
         assert synced == others
+
+
+class TestFinishedEventsStayFinished:
+    def button(self, view, label):
+        return next(item for item in view.walk_children() if getattr(item, "label", None) == label)
+
+    def test_buttons_pressed_as_the_last_date_ends_dont_bring_it_back(self, env):
+        event, _ = make_created_event(env, started=True)
+        member = event.participants[0].member
+
+        async def press_after_it_ended():
+            buttons = env.sched.EventButtons(event)
+            await event.end(reason="Everyone left")
+            interactions = []
+            for label in (buttons.unsubscribe_label, buttons.end_label):
+                interaction = FakeInteraction(member)
+                await self.button(buttons, label).callback(interaction)
+                interactions.append(interaction)
+            return interactions
+
+        for interaction in run(press_after_it_ended()):
+            assert interaction.responses == [("send_message", {"content": f"{event} is over.", "ephemeral": True})]
+        assert event not in env.sched.client.events
+
+    def test_availability_buttons_of_a_discarded_event(self, env):
+        event = env.make_event([env.make_participant("a")])
+        member = event.participants[0].member
+
+        async def press_after_discard():
+            buttons = env.sched.AvailabilityButtons(event)
+            await event.remove()
+            interaction = FakeInteraction(member)
+            await self.button(buttons, buttons.full_label).callback(interaction)
+            return interaction
+
+        interaction = run(press_after_discard())
+        assert interaction.responses[-1][1]["content"] == f"{event} is over."
+        assert event not in env.sched.client.events
+        assert not event.participants[0].full_availability_flag
+
+
+class TestReconnectingWhileLoading:
+    def test_the_update_loop_waits_for_saved_events_to_load(self, env, monkeypatch):
+        steps = []
+
+        async def retrieve_events():
+            if env.sched.client.loaded_json:
+                return
+            env.sched.client.loaded_json = True
+            steps.append("loading")
+            # Discord reconnects meanwhile, calling on_ready again
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            steps.append("loaded")
+
+        running = []
+        update = SimpleNamespace(is_running=lambda: bool(running), start=lambda: running.append(1) or steps.append("update loop"))
+        monkeypatch.setattr(env.sched.client, "loaded_json", False)
+        monkeypatch.setattr(env.sched.client, "retrieve_events", retrieve_events)
+        monkeypatch.setattr(env.sched.client, "change_presence", lambda **kwargs: asyncio.sleep(0))
+        monkeypatch.setattr(env.sched.client, "server_is_running", False)
+
+        async def start_server():
+            env.sched.client.server_is_running = True
+            steps.append("server")
+
+        monkeypatch.setattr(env.sched.client, "start_server", start_server)
+        monkeypatch.setattr(env.sched, "update", update)
+        monkeypatch.setattr(env.sched, "startup_lock", asyncio.Lock())
+
+        async def twice():
+            await asyncio.gather(env.sched.on_ready(), env.sched.on_ready())
+
+        run(twice())
+        assert steps == ["loading", "loaded", "server", "update loop"]
