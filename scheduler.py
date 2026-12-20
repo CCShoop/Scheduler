@@ -1934,10 +1934,11 @@ class Event:
         """
         Adds the participants the bot hasn't added to the event's thread yet, so it shows under the text channel for them.
         Each is added once, so people who leave the thread stay out of it. Adding someone doesn't notify them.
+        Unsubscribed participants aren't added until they resubscribe.
         """
         for participant in self.participants:
             member = participant.member
-            if participant.is_bot or member is None or member.id in self.thread_member_ids:
+            if participant.is_bot or not participant.subscribed or member is None or member.id in self.thread_member_ids:
                 continue
             # Tried once, so a failure isn't retried on every update; they can still join it themselves
             self.thread_member_ids.add(member.id)
