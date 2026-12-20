@@ -392,3 +392,60 @@ class TestSpacedFields:
         view = self.lay_out([Embed(title="A"), Embed(title="B"), Embed(title="C")])
         separators = [item for item in view.walk_children() if isinstance(item, Separator)]
         assert [separator.spacing for separator in separators] == [SeparatorSpacing.small] * 2
+
+
+class TestBesideTheThumbnail:
+    def embed(self, fields=4):
+        embed = Embed(title="Game Night")
+        embed.set_thumbnail(url="https://x/a.png")
+        for i in range(fields):
+            embed.add_field(name=f"Field {i}", value=f"value {i}")
+        return embed
+
+    def lay_out(self, embeds, **kwargs):
+        async def go():
+            return scheduler.laid_out("", embeds, **kwargs)
+        return run(go())
+
+    def section_and_rest(self, view):
+        (container,) = [item for item in view.children if isinstance(item, Container)]
+        (section,) = [item for item in container.children if isinstance(item, Section)]
+        rest = [item.content for item in container.children if isinstance(item, TextDisplay)]
+        return [item.content for item in section.children], rest
+
+    def test_first_two_fields_go_beside_it(self):
+        beside, rest = self.section_and_rest(self.lay_out([self.embed()]))
+        assert beside == ["## Game Night", "**Field 0**\nvalue 0", "**Field 1**\nvalue 1"]
+        assert rest == ["**Field 2**\nvalue 2", "**Field 3**\nvalue 3"]
+
+    def test_one_field_goes_beside_it(self):
+        beside, rest = self.section_and_rest(self.lay_out([self.embed(fields=1)]))
+        assert beside == ["## Game Night", "**Field 0**\nvalue 0"] and rest == []
+
+    def test_no_fields_leaves_just_the_heading(self):
+        beside, rest = self.section_and_rest(self.lay_out([self.embed(fields=0)]))
+        assert beside == ["## Game Night"] and rest == []
+
+    def test_unspaced_fields_beside_it_run_together(self):
+        beside, rest = self.section_and_rest(self.lay_out([self.embed()], spaced=False))
+        assert beside == ["## Game Night", "**Field 0**\nvalue 0\n**Field 1**\nvalue 1"]
+        assert rest == ["**Field 2**\nvalue 2\n**Field 3**\nvalue 3"]
+
+    def test_text_stays_in_order(self):
+        assert layout_text(self.lay_out([self.embed()])) == "\n".join(
+            ["## Game Night"] + [f"**Field {i}**\nvalue {i}" for i in range(4)])
+
+
+class TestNoCommonAvailabilityOnce:
+    def make(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")])
+        monkeypatch.setattr(env.sched.Event, "scheduling_status", property(lambda self: "No common availability"))
+        return event
+
+    def test_the_scheduling_message_says_it_only_in_the_status(self, env, monkeypatch):
+        general, availability = self.make(env, monkeypatch).get_availability_request_embeds()
+        assert [field.value for field in general.fields if field.name == "Status"] == ["No common availability"]
+        assert availability.description is None
+
+    def test_the_availabilities_alone_still_say_it(self, env, monkeypatch):
+        assert self.make(env, monkeypatch).get_availability_embed().description == "No common availability"

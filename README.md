@@ -35,6 +35,7 @@ A Discord bot that finds a time that works for everyone and turns it into a Disc
    - Connect and Speak, for [voice announcements](#voice-announcements)
    - Set Voice Channel Status, to show a running event's name on its [voice channel](#locations)
    - Create Public Threads, for each event's [thread](#using-the-bot)
+   - Send Messages in Threads, to post in those threads and add the participants to them
    - Mention @everyone, @here, and All Roles, only if you'll turn on [`/stagenotify`](#other-commands)
 5. Open the generated URL and add the bot to your server.
 
@@ -112,7 +113,7 @@ Run all commands in a server text channel. The bot posts event messages in the c
 
 Each event gets its own thread in that channel, named after the event as **Event: {name}** so it's clear which threads are the bot's, and the bot posts all of the event's messages there: the availability request, the event and its reminder, and cancellations. The channel only shows that the thread was started, so each event's conversation stays in one place, and mentions in the thread still notify people. The thread lasts the whole event, through rescheduling and every date of a multi-event. Commands used in the thread work as they do in the channel. Renaming the event with `/edit` renames the thread too; if the thread can't be renamed, the edit isn't made and you're told why. Discord only allows a thread to be renamed twice every 10 minutes, so a second rename soon after another may have to wait.
 
-Once the event is over, whether it ended or was cancelled, the bot archives the thread; if it can still be scheduled again, the thread is archived when the **Schedule Again** buttons go away. Scheduling again keeps using the same thread, renamed if you changed the event's name. Posting in an archived thread reopens it, and so does the bot when it needs to update a message there. If the thread is deleted, the bot starts a new one and posts the event's messages again. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, the bot posts in the channel itself. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
+Once the event is over, whether it ended or was cancelled, the bot archives the thread; if it can still be scheduled again, the thread is archived when the **Schedule Again** buttons go away. Scheduling again keeps using the same thread, renamed if you changed the event's name. Posting in an archived thread reopens it, and so does the bot when it needs to update a message there. If the thread is deleted, the bot starts a new one and posts the event's messages again. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, the bot posts in the channel itself. The bot adds the event's participants to the thread, so it shows under the channel for them, including people who join later. Being added doesn't notify anyone, and each person is added only once, so someone who leaves the thread stays out of it. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
 
 ### `/schedule`: find a time that works for everyone
 

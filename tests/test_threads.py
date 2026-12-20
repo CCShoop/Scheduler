@@ -613,3 +613,87 @@ class TestScheduleAgainReusesIt:
         thread.archived = True
         run(event.get_message_channel())
         assert thread.edits == [{"archived": False}]
+
+
+class TestAddingParticipants:
+    def make(self, env, *names):
+        participants = [env.make_participant(name) for name in names or ("a", "b")]
+        return env.make_event(participants), participants
+
+    def test_added_when_the_thread_is_used(self, env):
+        event, participants = self.make(env)
+        thread = run(event.get_message_channel())
+        assert thread.added_users == [participant.member for participant in participants]
+        assert event.thread_member_ids == {participant.member.id for participant in participants}
+
+    def test_each_is_added_once_so_people_who_leave_stay_out(self, env):
+        event, participants = self.make(env)
+        run(event.get_message_channel())
+        thread = run(event.get_message_channel())
+        assert len(thread.added_users) == 2
+
+    def test_people_who_join_later_are_added(self, env):
+        event, _ = self.make(env, "a")
+        thread = run(event.get_message_channel())
+        late = env.make_participant("late")
+        event.participants.append(late)
+        run(event.get_message_channel())
+        assert thread.added_users[-1] is late.member
+
+    def test_bots_arent_added(self, env):
+        event, (a, bot) = self.make(env)
+        bot.member.bot = True
+        thread = run(event.get_message_channel())
+        assert thread.added_users == [a.member]
+
+    def test_failures_are_logged_and_not_retried(self, env, caplog):
+        event, participants = self.make(env)
+        run(event.ensure_thread())
+        thread = thread_of(env, event)
+        thread.add_user_error = HTTPException(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+        run(event.get_message_channel())
+        assert "Failed to add a to its thread" in caplog.text
+        thread.add_user_error = None
+        run(event.get_message_channel())
+        assert thread.added_users == []
+
+    def test_a_new_thread_gets_everyone_again(self, env):
+        event, participants = self.make(env, "a")
+        old_thread = run(event.get_message_channel())
+        old_thread.deleted = True
+        new_thread = run(event.get_message_channel())
+        assert new_thread is not old_thread
+        assert new_thread.added_users == [participants[0].member]
+
+    def test_no_thread_no_adding(self, env):
+        event, _ = self.make(env, "a")
+        env.text_channel.bot_can_create_threads = False
+        assert run(event.get_message_channel()) is env.text_channel
+        assert event.thread_member_ids == set()
+
+    def test_saved(self, env, monkeypatch):
+        event, data = TestPersistence().saved(env)
+        run(event.get_message_channel())
+        data = event.to_dict()
+        assert TestPersistence().load(env, monkeypatch, data).thread_member_ids == event.thread_member_ids != set()
+
+    @pytest.mark.parametrize("value", ["missing", "5", None, [1, "2", 3]])
+    def test_missing_or_invalid_saved_ids(self, value):
+        data = {} if value == "missing" else {"thread_member_ids": value}
+        expected = {1, 3} if isinstance(value, list) else set()
+        assert scheduler.get_saved_thread_member_ids(data) == expected
+
+    def test_restored_schedule_again_buttons_keep_them(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")])
+        run(event.get_message_channel())
+        run(event.cancel(schedule_again=True))
+        (after_buttons,) = env.sched.client.schedule_again_events
+        monkeypatch.setattr(env.sched.client, "get_guild", lambda guild_id: env.guild)
+        restored = run(env.sched.AfterButtons.from_dict(after_buttons.to_dict()))
+        assert restored.event.thread_member_ids == event.thread_member_ids != set()
+
+    @pytest.mark.parametrize("start_time", ["", "tomorrow 8pm"])
+    def test_scheduling_again_keeps_them(self, env, monkeypatch, start_time):
+        test = TestScheduleAgainReusesIt()
+        event, _, calls = test.schedule_again(env, monkeypatch, start_time=start_time)
+        assert calls[0]["thread_member_ids"] == event.thread_member_ids

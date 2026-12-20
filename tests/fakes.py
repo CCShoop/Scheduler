@@ -214,6 +214,14 @@ class FakeThread(Thread):
         self.edit_error = None
         self.sent = []
         self.messages = {}
+        self.added_users = []
+        # Raised by add_user instead of adding, e.g. a member who can't see the thread
+        self.add_user_error = None
+
+    async def add_user(self, user):
+        if self.add_user_error is not None:
+            raise self.add_user_error
+        self.added_users.append(user)
 
     async def edit(self, reason=None, **kwargs):
         if self.edit_error is not None:

@@ -1045,6 +1045,8 @@ class Event:
         The event's discussion thread in its text channel, None if it doesn't have one.
     interested_user_ids: :class:`set[int]`
         Users the bot has seen marked interested in the event's guild events, the only ones that unmarking it unsubscribes.
+    thread_member_ids: :class:`set[int]`
+        Participants the bot has added to the event's thread, so it adds each only once and doesn't add back ones who left.
     cancelled: :class:`bool`
         Indicator of whether or not the event has been cancelled entirely, rather than just one occurrence.
     scheduled_events: :class:`Optional[list]`
@@ -1106,6 +1108,7 @@ class Event:
                  voice_status_channel_id: Optional[int] = None,
                  thread_id: Optional[int] = None,
                  interested_user_ids: Optional[set[int]] = None,
+                 thread_member_ids: Optional[set[int]] = None,
                  started_at: Optional[datetime] = None,
                  unresolved_participants: Optional[list[dict]] = None,
                  unresolved_scheduler_id: Optional[int] = 0,
@@ -1167,6 +1170,7 @@ class Event:
         self.voice_status_channel_id: Optional[int] = voice_status_channel_id
         self.thread_id: Optional[int] = thread_id
         self.interested_user_ids: set[int] = interested_user_ids if interested_user_ids is not None else set()
+        self.thread_member_ids: set[int] = set(thread_member_ids) if thread_member_ids is not None else set()
         self.cancelled: bool = False
         self.scheduled_events: list[ScheduledEvent] = scheduled_events if scheduled_events is not None else []
         self.reminder_flag: bool = reminder_flag
@@ -1854,6 +1858,8 @@ class Event:
             logger.warning(f"[{self}] Failed to start a thread: {e}")
             return
         self.thread_id = thread.id
+        # No one is in a new thread yet, including people who left an old one
+        self.thread_member_ids = set()
         logger.info(f"[{self}] Started thread")
 
     def forget_messages_in(self, channel_id: int) -> None:
@@ -1883,7 +1889,25 @@ class Event:
             await self.rename_thread()
         else:
             await self.unarchive_thread(thread)
+        await self.add_participants_to_thread(thread)
         return thread
+
+    async def add_participants_to_thread(self, thread) -> None:
+        """
+        Adds the participants the bot hasn't added to the event's thread yet, so it shows under the text channel for them.
+        Each is added once, so people who leave the thread stay out of it. Adding someone doesn't notify them.
+        """
+        for participant in self.participants:
+            member = participant.member
+            if participant.is_bot or member is None or member.id in self.thread_member_ids:
+                continue
+            # Tried once, so a failure isn't retried on every update; they can still join it themselves
+            self.thread_member_ids.add(member.id)
+            try:
+                await thread.add_user(member)
+                logger.info(f"[{self}] Added {member.name} to its thread")
+            except Exception as e:
+                logger.warning(f"[{self}] Failed to add {member.name} to its thread: {e}")
 
     async def unarchive_thread(self, thread) -> None:
         """Reopens the event's thread if Discord archived it for inactivity, so that its messages can be changed."""
@@ -2848,13 +2872,18 @@ class Event:
         """
         # Event info embed
         embeds = [self.get_general_embed()]
-        # Availabilities embed
-        embeds.append(self.get_availability_embed())
+        # Availabilities embed, without the status the general embed already shows
+        embeds.append(self.get_availability_embed(status=False))
         return embeds
 
-    def get_availability_embed(self) -> Embed:
+    def get_availability_embed(self, status: bool = True) -> Embed:
         """
         Gets the availability embed.
+
+        Arguments
+        ---------
+        status: :class:`bool`
+            Whether to say when there's no common availability, for when it's shown without the general embed's status.
 
         Returns
         -------
@@ -2862,7 +2891,7 @@ class Event:
             The embed containing each participant's availability.
         """
         embed = Embed(title="Availabilities", color=Color.blue())
-        if self.scheduling_status == "No common availability":
+        if status and self.scheduling_status == "No common availability":
             embed.description = self.scheduling_status
         for participant in self.participants:
             participantName = f"{participant}"
@@ -4308,6 +4337,7 @@ class Event:
         if not isinstance(event_interested_user_ids, list):
             event_interested_user_ids = []
         event_interested_user_ids = {user_id for user_id in event_interested_user_ids if isinstance(user_id, int)}
+        event_thread_member_ids = get_saved_thread_member_ids(data)
 
         # Attendees of the current occurrence, missing from data saved before they were tracked
         try:
@@ -4379,6 +4409,7 @@ class Event:
             voice_status_channel_id=event_voice_status_channel_id,
             thread_id=event_thread_id,
             interested_user_ids=event_interested_user_ids,
+            thread_member_ids=event_thread_member_ids,
             started_at=event_started_at,
             unresolved_participants=event_unresolved_participants,
             unresolved_scheduler_id=data["scheduler_id"],
@@ -4493,6 +4524,7 @@ class Event:
             'voice_status_channel_id': self.voice_status_channel_id,
             'thread_id': self.thread_id,
             'interested_user_ids': sorted(self.interested_user_ids),
+            'thread_member_ids': sorted(self.thread_member_ids),
             'started_at': self.started_at.isoformat() if self.started_at is not None else None,
             'voice_channel_prompt_message_id': voice_channel_prompt_message_id,
             'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)]
@@ -4630,7 +4662,8 @@ class ScheduleAgainModal(Modal):
                              description=event_description,
                              usernames=self.event.participants,
                              duration=event_duration,
-                             thread_id=self.event.thread_id)
+                             thread_id=self.event.thread_id,
+                             thread_member_ids=self.event.thread_member_ids)
                 followup = await interaction.followup.send(content="Event created.",
                                                            silent=True,
                                                            ephemeral=True)
@@ -4651,7 +4684,8 @@ class ScheduleAgainModal(Modal):
                            description=event_description,
                            usernames=", ".join([str(p.member.id) for p in self.event.participants]),
                            duration=event_duration,
-                           thread_id=self.event.thread_id)
+                           thread_id=self.event.thread_id,
+                           thread_member_ids=self.event.thread_member_ids)
             followup = await interaction.followup.send(content="Event scheduling started.",
                                                        silent=True,
                                                        ephemeral=True)
@@ -5641,7 +5675,8 @@ class ScheduleAgainButtons:
                       participants=participants,
                       duration=timedelta(minutes=data["duration"]),
                       multi_event=data["multi_event"],
-                      thread_id=data.get("thread_id") if isinstance(data.get("thread_id"), int) else None)
+                      thread_id=data.get("thread_id") if isinstance(data.get("thread_id"), int) else None,
+                      thread_member_ids=get_saved_thread_member_ids(data))
         if "schedule_again_expires_at" in data:
             expires_at = datetime.fromisoformat(data["schedule_again_expires_at"])
         else:
@@ -5931,6 +5966,10 @@ def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> l
     return texts
 
 
+# How many of an embed's fields go beside its thumbnail, with its heading, the most a section's 3 text displays fit
+THUMBNAIL_FIELDS: int = 2
+
+
 def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
                     spaced: bool = True, large_first_divider: bool = False) -> None:
     """
@@ -5982,7 +6021,12 @@ def _lay_out(view: LayoutView, content: str, embeds: list[Embed], button_rows: l
             large = large_first_divider and i == 1
             container.add_item(Separator(spacing=SeparatorSpacing.large if large else SeparatorSpacing.small))
         if heading and embed.thumbnail.url:
-            container.add_item(Section(TextDisplay(heading), accessory=Thumbnail(embed.thumbnail.url)))
+            # A section holds up to 3 text displays beside its thumbnail, so the first fields go beside it too,
+            # instead of leaving the space beside a short heading empty
+            beside, fitted_fields = fitted_fields[:THUMBNAIL_FIELDS], fitted_fields[THUMBNAIL_FIELDS:]
+            texts_beside = beside if spaced else ["\n".join(beside)] if beside else []
+            container.add_item(Section(TextDisplay(heading), *[TextDisplay(text) for text in texts_beside],
+                                       accessory=Thumbnail(embed.thumbnail.url)))
         elif heading:
             container.add_item(TextDisplay(heading))
         if spaced:
@@ -6223,6 +6267,14 @@ async def prompt_for_participants(interaction: Interaction, include_exclude: INC
 def is_this_bot(member: Member) -> bool:
     """Indicates whether the member is this bot, which never takes part in events."""
     return client.user is not None and member.id == client.user.id
+
+
+def get_saved_thread_member_ids(data: dict) -> set[int]:
+    """Gets who the bot added to a saved event's thread, missing from data saved before it added people."""
+    ids = data.get("thread_member_ids")
+    if not isinstance(ids, list):
+        return set()
+    return {user_id for user_id in ids if isinstance(user_id, int)}
 
 
 async def fetch_event_message(guild: Guild, text_channel: TextChannel, thread_id: Optional[int], message_id: int) -> Message:
@@ -6927,7 +6979,8 @@ async def create(event_name: str,
                  duration: Optional[int] = DEFAULT_EVENT_DURATION,
                  multi_event: Optional[bool] = False,
                  location: Optional[str] = None,
-                 thread_id: Optional[int] = None):
+                 thread_id: Optional[int] = None,
+                 thread_member_ids: Optional[set[int]] = None):
     """
     Creates an event with a specified start time.
 
@@ -6969,6 +7022,8 @@ async def create(event_name: str,
         An external location (e.g. a physical address) to use instead of a voice channel.
     thread_id: :class:`Optional[int]`
         A thread to send the event's messages in, such as the one of the event it's scheduled again from.
+    thread_member_ids: :class:`Optional[set[int]]`
+        Who the bot already added to that thread.
 
     Returns
     -------
@@ -7070,7 +7125,8 @@ async def create(event_name: str,
                   description=description,
                   duration=duration,
                   start_times=start_times,
-                  thread_id=thread_id)
+                  thread_id=thread_id,
+                  thread_member_ids=thread_member_ids)
     await event.make_scheduled_events()
     availability_states = get_availability_states()
     client.events.append(event)
@@ -7156,7 +7212,8 @@ async def schedule(event_name: str,
                    multi_event: Optional[bool] = False,
                    timeout_days: Optional[int] = DEFAULT_EVENT_TIMEOUT_DAYS,
                    location: Optional[str] = None,
-                   thread_id: Optional[int] = None):
+                   thread_id: Optional[int] = None,
+                   thread_member_ids: Optional[set[int]] = None):
     """
     Starts the scheduling of an event.
 
@@ -7199,6 +7256,8 @@ async def schedule(event_name: str,
         An external location (e.g. a physical address) to use instead of a voice channel.
     thread_id: :class:`Optional[int]`
         A thread to send the event's messages in, such as the one of the event it's scheduled again from.
+    thread_member_ids: :class:`Optional[set[int]]`
+        Who the bot already added to that thread.
 
     Returns
     -------
@@ -7250,7 +7309,8 @@ async def schedule(event_name: str,
                   duration=duration,
                   multi_event=multi_event,
                   timeout_at=timeout_at,
-                  thread_id=thread_id)
+                  thread_id=thread_id,
+                  thread_member_ids=thread_member_ids)
     availability_states = get_availability_states()
     client.events.append(event)
 
