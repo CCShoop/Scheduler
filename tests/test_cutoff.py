@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from libs.participant import DEFAULT_HOURS_PAST_MIDNIGHT_CUTOFF, TimeBlock
-from fakes import FakeGuild, at, make_member, read_json, run, write_json
+from fakes import FakeGuild, at, layout_text, make_member, read_json, run, write_json
 from test_lifecycle import FakeInteraction
 
 
@@ -439,14 +439,21 @@ class TestHelpCommand:
         run(sched.help_command.callback(interaction, topic))
         (kind, kwargs), = interaction.responses
         assert kind == "send_message" and kwargs["ephemeral"]
-        return kwargs["embed"]
+        assert kwargs["view"].has_components_v2()
+        return layout_text(kwargs["view"])
+
+    def shows_in_full(self, sched, text, topic):
+        embed = sched.HELP_TOPICS[topic]
+        # Nothing is cut to fit Components V2's limit
+        assert sched.get_embed_heading(embed) in text
+        assert sched.get_embed_fields_text(embed) in text
 
     def test_blank_shows_the_overview(self, sched):
-        assert self.use(sched, None) is sched.HELP_TOPICS["overview"]
+        self.shows_in_full(sched, self.use(sched, None), "overview")
 
     @pytest.mark.parametrize("topic", ["scheduling", "locations", "commands", "buttons", "availability", "managing", "announcements"])
     def test_shows_the_chosen_topic(self, sched, topic):
-        assert self.use(sched, topic) is sched.HELP_TOPICS[topic]
+        self.shows_in_full(sched, self.use(sched, topic), topic)
 
     def test_offers_each_topic(self, sched):
         (topic,) = sched.help_command.parameters

@@ -51,7 +51,7 @@ class TestLayOutMessage:
         embed.add_field(name="Duration", value="2 hours")
         embed.add_field(name="Multi Event", value="")
         view = self.lay_out(sched, embeds=[embed])
-        assert layout_text(view) == "## Game Night\nWaiting\n**Duration**\n2 hours\n\n**Multi Event**"
+        assert layout_text(view) == "## Game Night\nWaiting\n**Duration**\n2 hours\n**Multi Event**"
 
     def test_thumbnail_sits_beside_the_heading(self, sched):
         embed = Embed(title="Game Night")
@@ -189,21 +189,27 @@ def test_is_layout_message():
 
 
 class TestAvailabilityDescription:
-    def heading(self, event):
-        return scheduler.get_embed_heading(event.get_availability_request_embeds()[0])
+    def embed(self, event):
+        return event.get_availability_request_embeds()[0]
 
-    def test_description_replaces_awaiting_availability(self, env):
+    def status(self, event):
+        return [field.value for field in self.embed(event).fields if field.name == "Status"]
+
+    def test_description_shows_under_the_name(self, env):
         event = env.make_event([env.make_participant("a")], description="Bring snacks.")
-        assert self.heading(event) == f"## {event.name}\nBring snacks."
+        assert scheduler.get_embed_heading(self.embed(event)) == f"## {event.name}\nBring snacks."
+        assert self.status(event) == ["Awaiting availability"]
 
-    def test_without_a_description_the_status_shows(self, env):
+    def test_without_a_description_only_the_name_and_status_show(self, env):
         event = env.make_event([env.make_participant("a")])
-        assert self.heading(event) == f"## {event.name}\nAwaiting availability"
+        assert scheduler.get_embed_heading(self.embed(event)) == f"## {event.name}"
+        assert self.status(event) == ["Awaiting availability"]
 
-    def test_other_statuses_still_show(self, env, monkeypatch):
+    def test_other_statuses_show_alongside_the_description(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")], description="Bring snacks.")
         monkeypatch.setattr(env.sched.Event, "scheduling_status", property(lambda self: "No common availability"))
-        assert self.heading(event) == f"## {event.name}\nNo common availability"
+        assert scheduler.get_embed_heading(self.embed(event)) == f"## {event.name}\nBring snacks."
+        assert self.status(event) == ["No common availability"]
 
 
 
@@ -331,3 +337,58 @@ class TestRestoringLaidOutScheduleAgain:
         data["cancel_message"] = {}
         restored = self.restore(env, monkeypatch, data)
         assert (restored.content, restored.reason, restored.canceller) == ("", "", "")
+
+
+
+class TestFieldValuesAreTrimmed:
+    def test_trailing_newlines_dont_leave_a_gap(self):
+        embed = Embed().add_field(name="A", value="one\n\n").add_field(name="B", value="two")
+        assert scheduler.get_embed_fields_text(embed) == "**A**\none\n**B**\ntwo"
+
+    def test_blank_value_leaves_just_the_name(self):
+        embed = Embed().add_field(name="A", value="  \n").add_field(name="B", value="two")
+        assert scheduler.get_embed_fields_text(embed) == "**A**\n**B**\ntwo"
+
+
+
+class TestSpacedFields:
+    def lay_out(self, embeds, **kwargs):
+        async def go():
+            return scheduler.laid_out("", embeds, **kwargs)
+        return run(go())
+
+    def texts(self, view):
+        return [item.content for item in view.walk_children() if isinstance(item, TextDisplay)]
+
+    def test_each_field_is_its_own_text_display(self):
+        embed = Embed(title="Game Night").add_field(name="Status", value="Soon").add_field(name="Duration", value="2 hours")
+        assert self.texts(self.lay_out([embed])) == ["## Game Night", "**Status**\nSoon", "**Duration**\n2 hours"]
+
+    def test_unspaced_fields_run_together(self):
+        embed = Embed(title="Game Night").add_field(name="Status", value="Soon").add_field(name="Duration", value="2 hours")
+        assert self.texts(self.lay_out([embed], spaced=False)) == ["## Game Night", "**Status**\nSoon\n**Duration**\n2 hours"]
+
+    def test_too_many_fields_to_space_run_together_instead(self):
+        first = Embed(title="Availability")
+        for i in range(25):
+            first.add_field(name=f"Person {i}", value="Free")
+        second = Embed(title="More")
+        for i in range(25):
+            second.add_field(name=f"Other {i}", value="Busy")
+        view = self.lay_out([first, second])
+        assert len(tuple(view.walk_children())) <= 40
+        assert "**Person 0**\nFree\n**Person 1**\nFree" in "\n".join(self.texts(view))
+
+    def test_long_fields_are_fitted_to_the_text_limit(self):
+        embed = Embed(title="Game Night")
+        for i in range(5):
+            embed.add_field(name=f"Field {i}", value="x" * 1000)
+        view = self.lay_out([embed])
+        assert sum(len(text) for text in self.texts(view)) <= scheduler.MAX_LAYOUT_TEXT_LENGTH
+        assert len(self.texts(view)) == 6
+
+    def test_dividers_between_single_messages_embeds_stay_small(self):
+        from discord import SeparatorSpacing
+        view = self.lay_out([Embed(title="A"), Embed(title="B"), Embed(title="C")])
+        separators = [item for item in view.walk_children() if isinstance(item, Separator)]
+        assert [separator.spacing for separator in separators] == [SeparatorSpacing.small] * 2

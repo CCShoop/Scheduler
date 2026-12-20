@@ -2,10 +2,10 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from discord import EntityType
+from discord import Embed, EntityType
 
 from libs.participant import Participant, RemovedTime, TimeBlock
-from fakes import FakeScheduledEvent, FakeTextChannel, at, make_member, run
+from fakes import FakeScheduledEvent, FakeTextChannel, at, layout_text, make_member, run
 from test_lifecycle import FakeInteraction
 
 
@@ -750,4 +750,166 @@ class TestListEvents:
         interaction.guild = env.guild
         run(env.sched.listevents_command.callback(interaction))
         (followup,) = interaction.followups
-        assert [embed.title for embed in followup["embeds"][1:]] == [visible.get_general_embed().title]
+        text = layout_text(followup["view"])
+        assert f"## {visible.name}\n" in text
+        assert text.count("\n## ") == 1
+
+    def test_nothing_to_list(self, env):
+        interaction = FakeInteraction(make_member(7, "viewer"))
+        interaction.guild = env.guild
+        run(env.sched.listevents_command.callback(interaction))
+        assert interaction.followups == [{"content": "**No events found for this server.**", "ephemeral": True}]
+
+
+class TestListMyEvents:
+    def test_lists_only_the_users_events(self, env):
+        a = env.make_participant("a")
+        mine = env.make_event([a])
+        env.make_event([env.make_participant("b")])
+        interaction = FakeInteraction(a.member)
+        run(env.sched.listmyevents_command.callback(interaction))
+        (followup,) = interaction.followups
+        text = layout_text(followup["view"])
+        assert text.startswith("## All events you are in")
+        assert f"## {mine.name}\n" in text and text.count("\n## ") == 1
+
+    def test_in_no_events(self, env):
+        interaction = FakeInteraction(make_member(7, "viewer"))
+        run(env.sched.listmyevents_command.callback(interaction))
+        assert interaction.followups == [{"content": "**You are not in any events.**", "ephemeral": True}]
+
+
+class TestListedSchedulers:
+    def test_schedulers_are_entries_not_footers(self, env):
+        a, b = env.make_participant("a"), env.make_participant("b")
+        first = env.make_event([a], scheduler=a)
+        second = env.make_event([b], scheduler=b)
+        second.rescheduler = a
+        viewer = make_member(7, "viewer")
+        env.text_channel.members.append(viewer)
+        interaction = FakeInteraction(viewer)
+        interaction.guild = env.guild
+        run(env.sched.listevents_command.callback(interaction))
+        text = layout_text(interaction.followups[0]["view"])
+        assert f"**Scheduled by**\n{a}" in text
+        assert f"**Rescheduled by**\n{a}" in text
+        assert "-# " not in text
+
+    def test_status_is_an_entry_below_the_description(self, env):
+        event = env.make_event([env.make_participant("a")], description="Bring snacks.")
+        embed = event.get_general_embed(listed=True)
+        assert embed.description == "Bring snacks."
+        assert (embed.fields[0].name, embed.fields[0].value) == ("Status", "Awaiting availability")
+
+    def test_without_a_description_only_the_status_shows(self, env):
+        event = env.make_event([env.make_participant("a")])
+        embed = event.get_general_embed(listed=True)
+        assert embed.description is None
+        assert embed.fields[0].value == "Awaiting availability"
+
+    def test_upcoming_status_says_when_it_starts(self, env):
+        from test_lifecycle import make_created_event
+        event, _ = make_created_event(env, days=(1, 2), description="Bring snacks.")
+        embed = event.get_general_embed(listed=True)
+        assert embed.fields[0].value == f"Starts <t:{int(event.start_times[0].timestamp())}:R>"
+        assert embed.description == "Bring snacks."
+
+    def test_occurrences_leave_no_extra_gap(self, env):
+        from test_lifecycle import make_created_event
+        event, _ = make_created_event(env, days=(1, 2))
+        text = env.sched.get_embed_fields_text(event.get_general_embed(listed=True))
+        assert "\n\n\n" not in text
+        (occurrences,) = [field.value for field in event.get_general_embed(listed=True).fields if field.name == "Occurrences"]
+        assert not occurrences.endswith("\n")
+
+    def test_event_message_keeps_its_footer(self, env):
+        a = env.make_participant("a")
+        event = env.make_event([a], scheduler=a)
+        embed = event.get_general_embed()
+        assert embed.footer.text == f"Scheduled by {a}"
+        assert "Scheduled by" not in [field.name for field in embed.fields]
+
+    def test_listed_without_a_scheduler(self, env):
+        event = env.make_event([env.make_participant("a")])
+        event.scheduler = None
+        embed = event.get_general_embed(listed=True)
+        assert not embed.footer.text and "Scheduled by" not in [field.name for field in embed.fields]
+
+
+class TestLaidOutList:
+    def test_too_many_to_show_are_counted(self, env):
+        embeds = [Embed(title=f"Event {i}", description="Awaiting availability").add_field(name="Duration", value="1 hour")
+                  for i in range(30)]
+
+        async def lay_out():
+            return env.sched.laid_out_list("All events", embeds)
+
+        view = run(lay_out())
+        text = layout_text(view)
+        shown = text.count("## Event ")
+        assert 0 < shown < 30
+        assert f"Showing the first {shown} of 30" in text
+        assert len(tuple(view.walk_children())) <= 40
+
+    def test_large_divider_below_the_title_and_tight_entries(self, env):
+        embeds = [Embed(title=f"Event {i}").add_field(name="Status", value="x").add_field(name="Duration", value="y")
+                  for i in range(2)]
+
+        async def lay_out():
+            return env.sched.laid_out_list("All events", embeds)
+
+        from discord import SeparatorSpacing
+        from discord.ui import Separator, TextDisplay
+        view = run(lay_out())
+        separators = [item for item in view.walk_children() if isinstance(item, Separator)]
+        assert [separator.spacing for separator in separators] == [SeparatorSpacing.large, SeparatorSpacing.small]
+        assert all(separator.visible for separator in separators)
+        texts = [item.content for item in view.walk_children() if isinstance(item, TextDisplay)]
+        assert "**Status**\nx\n**Duration**\ny" in texts
+
+    def test_all_shown_when_they_fit(self, env):
+        embeds = [Embed(title=f"Event {i}") for i in range(3)]
+
+        async def lay_out():
+            return env.sched.laid_out_list("All events", embeds)
+
+        text = layout_text(run(lay_out()))
+        assert "Showing the first" not in text and text.count("## Event ") == 3
+
+    def test_a_heading_that_cant_fit_raises(self, env, monkeypatch):
+        def never_fits(*args, **kwargs):
+            raise ValueError("maximum number of children exceeded (40)")
+
+        monkeypatch.setattr(env.sched, "_lay_out", never_fits)
+        with pytest.raises(ValueError):
+            env.sched.laid_out_list("All events", [Embed(title="Event")])
+
+
+class TestAvailabilityCommand:
+    def interaction(self, env, member):
+        interaction = FakeInteraction(member)
+        interaction.guild, interaction.channel = env.guild, env.text_channel
+        return interaction
+
+    def test_one_event_shows_its_availability(self, env):
+        a = env.make_participant("a")
+        event = env.make_event([a])
+        interaction = self.interaction(env, a.member)
+        run(env.sched.availability_command.callback(interaction))
+        (followup,) = interaction.followups
+        assert followup["ephemeral"] and followup["view"].has_components_v2()
+        assert env.sched.get_embed_heading(event.get_availability_embed()) in layout_text(followup["view"])
+
+    def test_choosing_among_events_shows_the_chosen_ones(self, env):
+        a = env.make_participant("a")
+        env.make_event([a])
+        chosen = env.make_event([a])
+        interaction = self.interaction(env, a.member)
+        run(env.sched.availability_command.callback(interaction))
+        (select,) = interaction.followups[0]["view"].children
+        select._values = [chosen.get_limited_name(25)]
+        choice = self.interaction(env, a.member)
+        run(select.callback(choice))
+        (followup,) = choice.followups
+        assert env.sched.get_embed_heading(chosen.get_availability_embed()) in layout_text(followup["view"])
+

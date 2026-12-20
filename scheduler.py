@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from discord import (app_commands, Interaction, Intents, Client, Embed, Color, Activity,
                      ButtonStyle, EntityType, TextChannel, ActivityType, Status, EventStatus,
                      VoiceChannel, StageChannel, Message, SelectOption, ScheduledEvent, ChannelType,
-                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError, TextStyle,
+                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError, TextStyle, SeparatorSpacing,
                      Thread, HTTPException)
 from discord.ui import (View, LayoutView, Button, Modal, TextInput, TextDisplay, Select, ChannelSelect, UserSelect, RoleSelect, Label,
                         Checkbox, Container, Section, Thumbnail, Separator, ActionRow, Item)
@@ -2227,7 +2227,7 @@ class Event:
             return (self.availability_input_timer + timedelta(seconds=AVAILABILITY_COOLDOWN_SECONDS)) <= datetime.now().astimezone()
         return False
 
-    def get_general_embed(self, end_time: Optional[datetime] = None, card: bool = False) -> Embed:
+    def get_general_embed(self, end_time: Optional[datetime] = None, card: bool = False, listed: bool = False) -> Embed:
         """
         Gets the general embed for the event with status, image thumbnail, duration, location, etc.
 
@@ -2236,8 +2236,11 @@ class Event:
         end_time: :class:`Optional[datetime]`
             If the event has ended, includes the provided end time in the embed.
         card: :class:`bool`
-            Whether the message shows the guild event's card, which already shows
-            the name, image, location, and next start time, so the embed leaves them out.
+            Whether the message shows the guild event's card, which already shows the name, image, location,
+            description, and next start time, so the embed leaves them out, with a status only when it's news.
+        listed: :class:`bool`
+            Whether the event is listed with others, whose footers would run together,
+            so who scheduled it is a field instead.
 
         Returns
         -------
@@ -2266,7 +2269,7 @@ class Event:
                             inline=False)
         else:
             if end_time is None and not self.started:
-                # In the description so the relative timestamp keeps updating while Discord is out of focus
+                # Worked out in the description, then moved to the Status field below
                 if self.mins_until_start >= 0:
                     if not card:
                         embed.description = f"Starts {print_time_until(self.start_times[0])}"
@@ -2291,13 +2294,26 @@ class Event:
             # The card shows the next occurrence, so a single one isn't listed
             if len(self.start_times) > (1 if card else 0):
                 # Scheduled starts, a started occurrence's actual start is shown above
-                start_times = ""
-                for start_time in self.start_times:
-                    start_times += f"{print_date_time(start_time)}\n"
                 embed.add_field(name="Occurrences",
-                                value=start_times,
+                                value="\n".join(print_date_time(start_time) for start_time in self.start_times),
                                 inline=False)
             embed.timestamp = self.current_start_time
+        # The status worked out above becomes its own field, so that the description can be the event's own
+        status = embed.description
+        if card:
+            # The card shows the description and counts down to the start, so only what it doesn't say is shown
+            embed.description = None
+            if status and (self.started or end_time is not None or self.mins_until_start < 0):
+                embed.insert_field_at(0, name="Status", value=status, inline=False)
+        else:
+            embed.description = self.description or None
+            embed.insert_field_at(0, name="Status", value=status, inline=False)
+        if listed:
+            if self.rescheduler:
+                embed.add_field(name="Rescheduled by", value=str(self.rescheduler), inline=False)
+            elif self.scheduler:
+                embed.add_field(name="Scheduled by", value=str(self.scheduler), inline=False)
+            return embed
         if self.scheduler:
             if self.scheduler.member.avatar:
                 embed.set_footer(text=f"Scheduled by {self.scheduler}",
@@ -2819,11 +2835,7 @@ class Event:
             The list of embeds for the availability message.
         """
         # Event info embed
-        general_embed = self.get_general_embed()
-        # The mentions above already say who it's waiting on, so the description is more useful there
-        if self.description and self.scheduling_status == "Awaiting availability":
-            general_embed.description = self.description
-        embeds = [general_embed]
+        embeds = [self.get_general_embed()]
         # Availabilities embed
         embeds.append(self.get_availability_embed())
         return embeds
@@ -5867,16 +5879,22 @@ def get_embed_heading(embed: Embed) -> str:
     return "\n".join(lines)
 
 
-def get_embed_fields_text(embed: Embed) -> str:
-    """An embed's fields as bold names, each followed by its value."""
+def get_embed_field_texts(embed: Embed) -> list[str]:
+    """An embed's fields, each as its bold name followed by its value."""
     blocks = []
     for field in embed.fields:
         lines = [f"**{field.name}**"] if field.name else []
-        if field.value:
-            lines.append(field.value)
+        # Trimmed, since a trailing line break would leave a gap before the next field
+        if field.value and field.value.strip():
+            lines.append(field.value.strip())
         if lines:
             blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+    return blocks
+
+
+def get_embed_fields_text(embed: Embed) -> str:
+    """An embed's fields one after another, which the bold names set apart without blank lines between them."""
+    return "\n".join(get_embed_field_texts(embed))
 
 
 def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> list[str]:
@@ -5888,19 +5906,41 @@ def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> l
     return texts
 
 
-def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]]) -> None:
+def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
+                    spaced: bool = True, large_first_divider: bool = False) -> None:
     """
     Lays out a Components V2 message from what used to be its content and embeds, around its buttons.
     The content, which holds its mentions, stays above a container colored like the first embed.
     The embeds follow one another in the container, each heading beside its thumbnail, then the buttons,
     then the embeds' footers in small text.
+
+    Arguments
+    ---------
+    spaced: :class:`bool`
+        Whether each field is its own text display, which Discord puts a small gap between, instead of the fields
+        running together. They run together anyway if spacing them would take more components than Discord allows.
+    large_first_divider: :class:`bool`
+        Whether the divider after the first embed is larger, such as below a list's title.
     """
+    if spaced:
+        try:
+            _lay_out(view, content, embeds, button_rows, spaced=True, large_first_divider=large_first_divider)
+            return
+        except ValueError:
+            logger.info("Too many fields to space out in a message, laying them out together instead")
+    _lay_out(view, content, embeds, button_rows, spaced=False, large_first_divider=large_first_divider)
+
+
+def _lay_out(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
+             spaced: bool, large_first_divider: bool) -> None:
+    """Lays out the message for lay_out_message, raising ValueError if it takes more components than Discord allows."""
     view.clear_items()
     content = content.strip()
     # Fitted all at once, since the limit is on their total
+    field_texts = [get_embed_field_texts(embed) for embed in embeds]
     texts = [content]
-    for embed in embeds:
-        texts += [get_embed_heading(embed), get_embed_fields_text(embed)]
+    for embed, fields in zip(embeds, field_texts):
+        texts += [get_embed_heading(embed)] + fields
     footers = [embed.footer.text for embed in embeds if embed.footer.text]
     texts.append(" · ".join(footers))
     texts = fit_layout_texts(texts)
@@ -5908,16 +5948,23 @@ def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_
     if content:
         view.add_item(TextDisplay(content))
     container = Container(accent_color=embeds[0].color if embeds else None)
-    for i, embed in enumerate(embeds):
-        heading, fields_text = texts[1 + 2 * i], texts[2 + 2 * i]
+    position = 1
+    for i, (embed, fields) in enumerate(zip(embeds, field_texts)):
+        heading = texts[position]
+        fitted_fields = [text for text in texts[position + 1:position + 1 + len(fields)] if text]
+        position += 1 + len(fields)
         if i > 0:
-            container.add_item(Separator())
+            large = large_first_divider and i == 1
+            container.add_item(Separator(spacing=SeparatorSpacing.large if large else SeparatorSpacing.small))
         if heading and embed.thumbnail.url:
             container.add_item(Section(TextDisplay(heading), accessory=Thumbnail(embed.thumbnail.url)))
         elif heading:
             container.add_item(TextDisplay(heading))
-        if fields_text:
-            container.add_item(TextDisplay(fields_text))
+        if spaced:
+            for text in fitted_fields:
+                container.add_item(TextDisplay(text))
+        elif fitted_fields:
+            container.add_item(TextDisplay("\n".join(fitted_fields)))
     if button_rows:
         container.add_item(Separator())
         for row in button_rows:
@@ -5927,11 +5974,32 @@ def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_
     view.add_item(container)
 
 
-def laid_out(content: str, embeds: list[Embed]) -> LayoutView:
+def laid_out(content: str, embeds: list[Embed], **kwargs) -> LayoutView:
     """Lays out a Components V2 message without buttons, from what used to be its content and embeds."""
     view = LayoutView(timeout=None)
-    lay_out_message(view, content=content, embeds=embeds, button_rows=[])
+    lay_out_message(view, content=content, embeds=embeds, button_rows=[], **kwargs)
     return view
+
+
+def laid_out_list(title: str, embeds: list[Embed]) -> LayoutView:
+    """
+    Lays out a Components V2 message listing embeds under a title, such as events.
+    Discord allows 40 components in a message, so the ones that don't fit are left out and counted instead.
+    """
+    shown = len(embeds)
+    while True:
+        heading = Embed(title=title, color=Color.blue())
+        if shown < len(embeds):
+            heading.description = f"Showing the first {shown} of {len(embeds)}, there are too many to show at once."
+        try:
+            # Events' fields run together, so more fit, with a larger divider below the title
+            view = LayoutView(timeout=None)
+            _lay_out(view, "", [heading] + embeds[:shown], [], spaced=False, large_first_divider=True)
+            return view
+        except ValueError:
+            if shown == 0:
+                raise
+            shown -= 1
 
 
 def is_layout_message(message: Message) -> bool:
@@ -7435,18 +7503,11 @@ async def schedule_as_description_context_menu(interaction: Interaction, message
 @client.tree.command(name='listevents', description='List all events in this server.')
 async def listevents_command(interaction: Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
-    foundEvents = False
-    content = ""
-    embeds = [Embed(title=f"All events in {interaction.guild.name}", color=Color.blue())]
-    for event in client.events:
-        # Events in channels the user can't see aren't listed
-        if event.guild == interaction.guild and can_see_channel(event.text_channel, interaction.user):
-            foundEvents = True
-            embed = event.get_general_embed()
-            embed.color = Color.dark_green()
-            embeds.append(embed)
-    if foundEvents:
-        await interaction.followup.send(embeds=embeds, ephemeral=True)
+    # Events in channels the user can't see aren't listed
+    embeds = [event.get_general_embed(listed=True) for event in client.events
+              if event.guild == interaction.guild and can_see_channel(event.text_channel, interaction.user)]
+    if embeds:
+        await interaction.followup.send(view=laid_out_list(f"All events in {interaction.guild.name}", embeds), ephemeral=True)
     else:
         content = "**No events found for this server.**"
         await interaction.followup.send(content=content, ephemeral=True)
@@ -7455,17 +7516,10 @@ async def listevents_command(interaction: Interaction):
 @client.tree.command(name='listmyevents', description='List all events that you are in.')
 async def listmyevents_command(interaction: Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
-    foundEvents = False
-    content = ""
-    embeds = [Embed(title="All events you are in", color=Color.blue())]
-    for event in client.events:
-        if interaction.user.id in [p.member.id for p in event.participants]:
-            foundEvents = True
-            embed = event.get_general_embed()
-            embed.color = Color.dark_green()
-            embeds.append(embed)
-    if foundEvents:
-        await interaction.followup.send(embeds=embeds, ephemeral=True)
+    embeds = [event.get_general_embed(listed=True) for event in client.events
+              if interaction.user.id in [p.member.id for p in event.participants]]
+    if embeds:
+        await interaction.followup.send(view=laid_out_list("All events you are in", embeds), ephemeral=True)
     else:
         content = "**You are not in any events.**"
         await interaction.followup.send(content=content, ephemeral=True)
@@ -7481,8 +7535,7 @@ async def availability_command(interaction: Interaction):
     if len(events) == 0:
         await interaction.followup.send(content="**No events were found using this text channel.**", ephemeral=True)
     elif len(events) == 1:
-        embed = events[0].get_availability_embed()
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(view=laid_out("", [events[0].get_availability_embed()]), ephemeral=True)
     else:
         options = [SelectOption(label=event.get_limited_name(25), value=event.get_limited_name(25)) for event in events]
         select = Select(placeholder="Select an event", options=options)
@@ -7491,8 +7544,7 @@ async def availability_command(interaction: Interaction):
             await interaction.response.defer(ephemeral=True, thinking=True)
             for event in events:
                 if event.get_limited_name(25) == select.values[0]:
-                    embed = event.get_availability_embed()
-                    await interaction.followup.send(embed=embed)
+                    await interaction.followup.send(view=laid_out("", [event.get_availability_embed()]))
                     return
 
         select.callback = select_callback
@@ -7607,7 +7659,7 @@ async def stagenotify_command(interaction: Interaction, notify: bool):
 @app_commands.describe(topic='What to show help for. Leave blank for an overview of the bot and its topics.')
 @app_commands.choices(topic=[app_commands.Choice(name=embed.title, value=key) for key, embed in HELP_TOPICS.items()])
 async def help_command(interaction: Interaction, topic: Optional[str] = None):
-    await interaction.response.send_message(embed=HELP_TOPICS.get(topic, HELP_TOPICS["overview"]), ephemeral=True)
+    await interaction.response.send_message(view=laid_out("", [HELP_TOPICS.get(topic, HELP_TOPICS["overview"])]), ephemeral=True)
 
 
 def first_start_time(event):

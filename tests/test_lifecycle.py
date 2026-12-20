@@ -1991,7 +1991,7 @@ class TestSavingBeforeLoading:
 
 
 class TestGeneralEmbedStartTime:
-    # The start time is the description, not a field, so its relative timestamp keeps updating while Discord is out of focus
+    # The status is its own field, so the description can be the event's own
     def start_in(self, env, event, minutes):
         event.start_times[0] = env.sched.now() + timedelta(minutes=minutes)
         return int(event.start_times[0].timestamp())
@@ -1999,53 +1999,71 @@ class TestGeneralEmbedStartTime:
     def field_names(self, embed):
         return [field.name for field in embed.fields]
 
+    def status(self, embed):
+        statuses = [field.value for field in embed.fields if field.name == "Status"]
+        assert len(statuses) <= 1
+        return statuses[0] if statuses else None
+
     def test_upcoming_event_says_when_it_starts(self, env):
         event, _ = make_created_event(env)
         start_timestamp = self.start_in(env, event, 60)
         embed = event.get_general_embed()
-        assert embed.description == f"Starts <t:{start_timestamp}:R>"
-        assert "Starts" not in self.field_names(embed)
-
-    def test_upcoming_event_with_a_card_leaves_it_to_the_card(self, env):
-        event, _ = make_created_event(env)
-        self.start_in(env, event, 60)
-        embed = event.get_general_embed(card=True)
+        assert self.status(embed) == f"Starts <t:{start_timestamp}:R>"
+        assert embed.fields[0].name == "Status"
         assert embed.description is None
 
-    def test_upcoming_event_with_a_card_leaves_its_description_to_the_card(self, env):
-        event, _ = make_created_event(env, description="Bring snacks.")
-        self.start_in(env, event, 60)
-        assert event.get_general_embed(card=True).description is None
-
-    def test_upcoming_event_without_a_card_says_when_it_starts_even_with_a_description(self, env):
+    def test_description_is_the_events_own(self, env):
         event, _ = make_created_event(env, description="Bring snacks.")
         start_timestamp = self.start_in(env, event, 60)
-        assert event.get_general_embed().description == f"Starts <t:{start_timestamp}:R>"
+        embed = event.get_general_embed()
+        assert embed.description == "Bring snacks."
+        assert self.status(embed) == f"Starts <t:{start_timestamp}:R>"
+
+    def test_not_created_yet_shows_the_scheduling_status(self, env):
+        event = env.make_event([env.make_participant("a")], description="Bring snacks.")
+        embed = event.get_general_embed()
+        assert embed.description == "Bring snacks."
+        assert self.status(embed) == "Awaiting availability"
+
+    def test_upcoming_event_with_a_card_leaves_it_to_the_card(self, env):
+        event, _ = make_created_event(env, description="Bring snacks.")
+        self.start_in(env, event, 60)
+        embed = event.get_general_embed(card=True)
+        assert embed.description is None and self.status(embed) is None
 
     def test_missed_start_with_a_card_still_says_when_it_was(self, env):
-        event, _ = make_created_event(env)
+        event, _ = make_created_event(env, description="Bring snacks.")
         start_timestamp = self.start_in(env, event, -30)
         embed = event.get_general_embed(card=True)
-        assert embed.description == f"Scheduled start time was <t:{start_timestamp}:R>"
+        assert self.status(embed) == f"Scheduled start time was <t:{start_timestamp}:R>"
+        assert embed.description is None
+
+    def test_started_event_with_a_card_says_when_it_started(self, env):
+        event, _ = make_created_event(env, started=True)
+        embed = event.get_general_embed(card=True)
+        assert self.status(embed) == f"Started <t:{int(event.start_times[0].timestamp())}:R>"
+
+    def test_ended_event_with_a_card_says_so(self, env):
+        event, _ = make_created_event(env, started=True)
+        embed = event.get_general_embed(end_time=env.sched.now(), card=True)
+        assert self.status(embed) == event.scheduling_status
+        assert "Ended" in self.field_names(embed)
 
     def test_event_starting_within_a_minute_still_says_when_it_starts(self, env):
         event, _ = make_created_event(env)
         start_timestamp = self.start_in(env, event, 0.5)
-        embed = event.get_general_embed()
-        assert embed.description == f"Starts <t:{start_timestamp}:R>"
+        assert self.status(event.get_general_embed()) == f"Starts <t:{start_timestamp}:R>"
 
     def test_missed_start_says_when_it_was(self, env):
         event, _ = make_created_event(env)
         start_timestamp = self.start_in(env, event, -30)
-        embed = event.get_general_embed()
-        assert embed.description == f"Scheduled start time was <t:{start_timestamp}:R>"
-        assert "Scheduled start time was" not in self.field_names(embed)
+        assert self.status(event.get_general_embed()) == f"Scheduled start time was <t:{start_timestamp}:R>"
 
     def test_started_event_says_when_it_started(self, env):
         event, _ = make_created_event(env, started=True)
         embed = event.get_general_embed()
         start_timestamp = int(event.start_times[0].timestamp())
-        assert embed.description == f"Started <t:{start_timestamp}:R>"
+        assert self.status(embed) == f"Started <t:{start_timestamp}:R>"
         started_fields = [field.value for field in embed.fields if field.name == "Start Time"]
         assert started_fields == [f"<t:{start_timestamp}:F>"]
 
@@ -2057,9 +2075,9 @@ class TestGeneralEmbedStartTime:
         run(event.start(reason="test"))
         embed = event.get_general_embed()
         start_timestamp = int(event.started_at.timestamp())
-        assert embed.description == f"Started <t:{start_timestamp}:R>"
+        assert self.status(embed) == f"Started <t:{start_timestamp}:R>"
         assert [field.value for field in embed.fields if field.name == "Start Time"] == [f"<t:{start_timestamp}:F>"]
-        assert self.occurrences(embed) == [f"<t:{int(first.start_time.timestamp())}:F>\n<t:{int(second.start_time.timestamp())}:F>\n"]
+        assert self.occurrences(embed) == [f"<t:{int(first.start_time.timestamp())}:F>\n<t:{int(second.start_time.timestamp())}:F>"]
         assert embed.timestamp == event.started_at
 
     def test_ended_event_shows_actual_duration(self, env):
@@ -2074,7 +2092,7 @@ class TestGeneralEmbedStartTime:
     def test_ended_event_keeps_its_status(self, env):
         event, _ = make_created_event(env, started=True)
         embed = event.get_general_embed(end_time=env.sched.now())
-        assert embed.description == event.scheduling_status
+        assert self.status(embed) == event.scheduling_status
         assert "Ended" in self.field_names(embed)
 
 
