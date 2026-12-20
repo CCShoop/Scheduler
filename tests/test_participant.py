@@ -319,6 +319,35 @@ class TestAvailabilityEditing:
         participant.set_no_availability()
         assert participant.availability == []
 
+    def test_set_no_availability_forgets_times_other_events_took(self):
+        participant = make_participant(availability=[TimeBlock(at(1, 8), at(1, 12))])
+        participant.remove_availability_for_event("other", [TimeBlock(at(1, 8), at(1, 9))])
+        participant.set_no_availability()
+        # Re-taking the other event's times, as after every availability submission, restores nothing
+        participant.remove_availability_for_event("other", [TimeBlock(at(1, 8), at(1, 9))])
+        assert participant.availability == []
+        assert not participant.answered
+        # The other event still blocks its time
+        assert [rt.event_name for rt in participant.removed_times] == ["other"]
+
+    def test_set_no_availability_for_one_day_forgets_only_that_days_taken_times(self):
+        participant = make_participant(availability=[TimeBlock(at(1, 8), at(1, 12)), TimeBlock(at(2, 8), at(2, 12))])
+        participant.remove_availability_for_event("other", [TimeBlock(at(1, 8), at(1, 9)), TimeBlock(at(2, 8), at(2, 9))])
+        participant.set_no_availability(at(1, 0).date())
+        participant.restore_availability_for_event("other")
+        assert blocks(participant) == [(at(2, 8), at(2, 12))]
+
+    def test_clear_full_availability_forgets_times_other_events_took(self, monkeypatch):
+        import libs.participant as participant_lib
+        monkeypatch.setattr(participant_lib, "get_cutoff", lambda user_id: 2)
+        participant = make_participant(availability=[TimeBlock(at(0, 22), at(1, 6))], full_availability_flag=True)
+        # Taken from both sides of the 2 AM cutoff
+        participant.remove_availability_for_event("other", [TimeBlock(at(0, 23), at(1, 4))])
+        participant.clear_full_availability()
+        participant.restore_availability_for_event("other")
+        # Only what's past the cutoff comes back
+        assert blocks(participant) == [(at(1, 2), at(1, 6))]
+
     def test_dict_round_trip(self):
         member = SimpleNamespace(id=1, name="tester", nick=None, bot=False)
         participant = Participant(member=member, availability=[TimeBlock(at(1, 8), at(1, 10))],
