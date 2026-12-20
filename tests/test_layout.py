@@ -1,4 +1,4 @@
-'''The availability message is laid out with Components V2, built from the embeds it used to have.'''
+'''The availability and cancellation messages are laid out with Components V2, built from the embeds they used to have.'''
 
 import pytest
 from discord import Color, Embed, NotFound
@@ -6,8 +6,8 @@ from discord.ui import ActionRow, Button, Container, Section, Separator, TextDis
 from types import SimpleNamespace
 
 import scheduler
-from fakes import layout_text, run
-from test_lifecycle import FakeMessage
+from fakes import has_buttons, layout_text, run
+from test_lifecycle import FakeMessage, make_created_event
 
 REAL_UPDATE_AVAILABILITY_MESSAGE = scheduler.Event.update_availability_message
 
@@ -204,3 +204,130 @@ class TestAvailabilityDescription:
         event = env.make_event([env.make_participant("a")], description="Bring snacks.")
         monkeypatch.setattr(env.sched.Event, "scheduling_status", property(lambda self: "No common availability"))
         assert self.heading(event) == f"## {event.name}\nNo common availability"
+
+
+
+def buttons_of(view):
+    return [item for item in view.walk_children() if isinstance(item, Button)]
+
+
+class TestCancellationMessage:
+    def test_laid_out_with_the_mentions_above(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.cancel(reason="Rain.", canceller="a"))
+        (kwargs,) = env.text_channel.event_sent
+        assert set(kwargs) == {"view"}
+        view = kwargs["view"]
+        assert view.has_components_v2()
+        mentions, container = top_level(view)
+        assert isinstance(mentions, TextDisplay) and "<@" in mentions.content
+        assert container.accent_color == Color(0xFF0000)
+        text = layout_text(view)
+        assert f"## Event Cancelled\n{event} has been cancelled." in text
+        assert "**Reason for Cancellation**\nRain." in text
+
+    def test_without_schedule_again_it_has_no_buttons(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.cancel(reason="Rain."))
+        assert not has_buttons(env.text_channel.event_sent[0])
+
+    def test_occurrences_cancelled(self, env):
+        event, scheduled_events = make_created_event(env, days=(1, 2, 3))
+        run(event.cancel_occurrences(scheduled_events[1:], reason="Rain.", canceller="a"))
+        view = env.text_channel.event_sent[-1]["view"]
+        assert view.has_components_v2()
+        assert "## Occurrences Cancelled\n" in layout_text(view)
+
+
+class TestLaidOutScheduleAgain:
+    def cancel(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.cancel(reason="Rain.", canceller="a", schedule_again=True))
+        (after_buttons,) = env.sched.client.schedule_again_events
+        return event, after_buttons
+
+    def test_buttons_are_laid_out_under_the_message(self, env):
+        event, after_buttons = self.cancel(env)
+        assert isinstance(after_buttons, env.sched.LayoutAfterButtons)
+        assert env.text_channel.event_sent[0] == {"view": after_buttons}
+        (row,) = [item for item in after_buttons.walk_children() if isinstance(item, ActionRow)]
+        assert [button.label for button in row.children] == ["Schedule Again", "Forget"]
+        assert "**Reason for Cancellation**\nRain." in layout_text(after_buttons)
+
+    def test_removing_them_keeps_the_message(self, env):
+        event, after_buttons = self.cancel(env)
+        # Buttons aren't text, so the text stays the same
+        text = layout_text(after_buttons)
+        run(after_buttons.remove())
+        (edit,) = after_buttons.message.edits
+        assert edit["view"].has_components_v2() and not buttons_of(edit["view"])
+        assert layout_text(edit["view"]) == text
+
+    def test_disabling_them_keeps_them_laid_out(self, env):
+        event, after_buttons = self.cancel(env)
+        run(after_buttons.disable())
+        assert after_buttons.message.edits[-1]["view"] is after_buttons
+        assert all(button.disabled for button in buttons_of(after_buttons))
+
+    def test_replaces_classic_buttons_from_an_ending(self, env):
+        event = env.make_event([env.make_participant("a")])
+        classic = event.get_after_buttons()
+        run(event.cancel(reason="Rain.", schedule_again=True))
+        assert env.sched.client.schedule_again_events == [event.after_buttons]
+        assert event.after_buttons is not classic
+
+    def test_ended_message_keeps_classic_buttons(self, env):
+        event, _ = make_created_event(env, started=True)
+        message = event.event_buttons_message = run(env.text_channel.send(content="event"))
+        run(event.end())
+        assert type(event.after_buttons) is env.sched.AfterButtons
+        assert not message.edits[-1]["view"].has_components_v2()
+
+    def test_removing_classic_ones_leaves_the_ended_message_without_buttons(self, env):
+        event, _ = make_created_event(env, started=True)
+        message = event.event_buttons_message = run(env.text_channel.send(content="event"))
+        run(event.end())
+        run(event.after_buttons.remove())
+        assert message.edits[-1]["view"] is None
+
+
+class TestRestoringLaidOutScheduleAgain:
+    def restore(self, env, monkeypatch, data):
+        monkeypatch.setattr(env.sched.client, "get_guild", lambda guild_id: env.guild)
+        env.guild.channels[env.text_channel.id] = env.text_channel
+        return run(env.sched.AfterButtons.from_dict(data))
+
+    def saved(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.cancel(reason="Rain.", canceller="a", schedule_again=True))
+        (after_buttons,) = env.sched.client.schedule_again_events
+        data = after_buttons.to_dict()
+        env.sched.client.schedule_again_events.clear()
+        return after_buttons, data
+
+    def test_saves_what_the_message_says(self, env):
+        after_buttons, data = self.saved(env)
+        assert data["cancel_message"] == {"content": after_buttons.content, "reason": "Rain.", "canceller": "a"}
+
+    def test_restored_laid_out_again(self, env, monkeypatch):
+        original, data = self.saved(env)
+        restored = self.restore(env, monkeypatch, data)
+        assert isinstance(restored, env.sched.LayoutAfterButtons)
+        assert restored.message.edits[-1]["view"] is restored
+        assert layout_text(restored) == layout_text(original)
+
+    def test_classic_ones_are_restored_classic(self, env, monkeypatch):
+        _, data = self.saved(env)
+        del data["cancel_message"]
+        assert type(self.restore(env, monkeypatch, data)) is env.sched.AfterButtons
+
+    def test_invalid_saved_message_is_restored_classic(self, env, monkeypatch):
+        _, data = self.saved(env)
+        data["cancel_message"] = "garbage"
+        assert type(self.restore(env, monkeypatch, data)) is env.sched.AfterButtons
+
+    def test_missing_parts_are_blank(self, env, monkeypatch):
+        _, data = self.saved(env)
+        data["cancel_message"] = {}
+        restored = self.restore(env, monkeypatch, data)
+        assert (restored.content, restored.reason, restored.canceller) == ("", "", "")

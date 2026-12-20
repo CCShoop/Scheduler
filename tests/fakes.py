@@ -381,3 +381,19 @@ def layout_text(view):
     """All the text of a Components V2 message's layout, in order."""
     from discord.ui import TextDisplay
     return "\n".join(item.content for item in view.walk_children() if isinstance(item, TextDisplay))
+
+
+def sent_text(kwargs):
+    """The text of a sent message, whether it was laid out with Components V2 or put in an embed."""
+    view = kwargs.get("view")
+    if view is not None and view.has_components_v2():
+        return layout_text(view)
+    embed = kwargs["embed"]
+    return "\n".join([f"## {embed.title}", embed.description or ""] + [f"**{field.name}**\n{field.value}" for field in embed.fields])
+
+
+def has_buttons(kwargs):
+    """Whether a sent message has any buttons."""
+    from discord.ui import Button
+    view = kwargs.get("view")
+    return view is not None and any(isinstance(item, Button) for item in view.walk_children())

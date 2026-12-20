@@ -6,7 +6,7 @@ import pytest
 from discord import ChannelType, Embed, HTTPException
 
 import scheduler
-from fakes import FakeTextChannel, FakeThread, at, noop, run
+from fakes import FakeTextChannel, FakeThread, at, noop, run, sent_text
 from test_attach import attach  # noqa: F401  (fixture)
 from test_lifecycle import FakeInteraction, FakeMessage, make_created_event
 
@@ -31,7 +31,7 @@ class TestStartingTheThread:
         run(event.update_availability_message())
         (thread,) = env.text_channel.threads
         assert event.thread_id == thread.id
-        assert thread.name == event.name
+        assert thread.name == f"Event: {event.name}"
         assert thread.type == ChannelType.public_thread
         assert thread.auto_archive_duration == env.sched.THREAD_AUTO_ARCHIVE_MINUTES
         assert event.availability_message.channel is thread
@@ -70,7 +70,7 @@ class TestStartingTheThread:
         event = env.make_event([env.make_participant("a")])
         event.name = "x" * 150
         run(event.ensure_thread())
-        assert thread_of(env, event).name == "x" * 100
+        assert thread_of(env, event).name == "Event: " + "x" * 93
 
     def test_without_the_permission_messages_go_in_the_channel(self, env, real_messages):
         env.text_channel.bot_can_create_threads = False
@@ -107,7 +107,7 @@ class TestMessagesInTheThread:
         event, scheduled_events = make_created_event(env, days=(1, 2))
         run(event.ensure_thread())
         run(event.cancel_occurrences([scheduled_events[1]], reason="nope", canceller="a"))
-        assert thread_of(env, event).sent[0]["embed"].title == "Occurrence Cancelled"
+        assert "## Occurrence Cancelled\n" in sent_text(thread_of(env, event).sent[0])
 
     @pytest.fixture
     def reminder_embed(self, env, monkeypatch):
@@ -256,7 +256,7 @@ class TestRenaming:
         event, _ = make_created_event(env)
         run(event.ensure_thread())
         run(env.sched.edit_event(event, name="Renamed"))
-        assert thread_of(env, event).name == "Renamed"
+        assert thread_of(env, event).name == "Event: Renamed"
 
     def test_rename_reopens_a_thread_archived_for_inactivity(self, env):
         event, _ = make_created_event(env)
@@ -264,19 +264,75 @@ class TestRenaming:
         thread = thread_of(env, event)
         thread.archived = True
         run(env.sched.edit_event(event, name="Renamed"))
-        assert thread.name == "Renamed" and not thread.archived
+        assert thread.name == "Event: Renamed" and not thread.archived
 
     def test_rename_without_a_thread(self, env):
         event, _ = make_created_event(env)
         run(env.sched.edit_event(event, name="Renamed"))
         assert event.thread_id is None
 
-    def test_failing_to_rename_it_is_only_logged(self, env):
-        event, _ = make_created_event(env)
+    def test_failing_to_rename_it_blocks_the_edit(self, env):
+        event, (scheduled_event,) = make_created_event(env)
+        old_name = event.name
         run(event.ensure_thread())
         thread_of(env, event).edit_error = RuntimeError("Missing Permissions")
-        run(env.sched.edit_event(event, name="Renamed"))
-        assert event.name == "Renamed"
+        with pytest.raises(Exception, match=r"the event's thread couldn't be renamed \(Missing Permissions\)"):
+            run(env.sched.edit_event(event, name="Renamed"))
+        assert event.name == old_name
+        assert scheduled_event.edits == []
+
+    def test_rename_limit_blocks_the_edit_without_waiting_it_out(self, env, monkeypatch):
+        event, _ = make_created_event(env)
+        old_name = event.name
+        run(event.ensure_thread())
+        thread = thread_of(env, event)
+        monkeypatch.setattr(env.sched, "THREAD_RENAME_TIMEOUT_SECONDS", 0.01)
+
+        async def rate_limited(**kwargs):
+            # Like discord.py waiting out Discord's rename limit
+            await env.sched.asyncio.sleep(60)
+
+        monkeypatch.setattr(thread, "edit", rate_limited)
+        with pytest.raises(Exception, match="only allows renaming it twice every 10 minutes"):
+            run(env.sched.edit_event(event, name="Renamed"))
+        assert event.name == old_name
+
+    def test_the_edit_command_reports_it(self, env):
+        a = env.make_participant("a")
+        event = env.make_event([a])
+        run(event.ensure_thread())
+        thread_of(env, event).edit_error = RuntimeError("Missing Permissions")
+        interaction = FakeInteraction(a.member)
+        interaction.guild, interaction.channel = env.guild, env.text_channel
+        run(env.sched.edit_command.callback(interaction, name="Renamed"))
+        assert interaction.followups == [{"content": "Error editing event: the event's thread couldn't be renamed (Missing Permissions)",
+                                          "ephemeral": True}]
+
+    def test_failing_to_rename_it_otherwise_is_only_logged(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.ensure_thread())
+        thread = thread_of(env, event)
+        thread.name = "Old name"
+        thread.edit_error = RuntimeError("Missing Permissions")
+        # Renamed when the next message is sent, such as for a thread from before names were marked
+        assert run(event.get_message_channel()) is thread
+
+
+class TestThreadName:
+    def test_marked_as_the_events(self, env):
+        assert env.sched.get_thread_name("Game Night") == "Event: Game Night"
+
+    def test_cut_to_discords_limit(self, env):
+        assert len(env.sched.get_thread_name("x" * 150)) == 100
+
+    def test_a_thread_from_before_names_were_marked_is_renamed_once(self, env):
+        event = env.make_event([env.make_participant("a")])
+        run(event.ensure_thread())
+        thread = thread_of(env, event)
+        thread.name = event.name
+        run(event.get_message_channel())
+        run(event.get_message_channel())
+        assert [edit["name"] for edit in thread.edits if "name" in edit] == [f"Event: {event.name}"]
 
 
 class TestDeletedThread:
@@ -548,7 +604,7 @@ class TestScheduleAgainReusesIt:
         _, thread, _ = self.schedule_again(env, monkeypatch, name="Renamed")
         (new_event,) = [event for event in env.sched.client.events if event.name == "Renamed"]
         assert run(new_event.get_message_channel()) is thread
-        assert thread.name == "Renamed"
+        assert thread.name == "Event: Renamed"
 
     def test_a_reopened_thread_with_the_same_name_isnt_renamed(self, env):
         event = env.make_event([env.make_participant("a")])

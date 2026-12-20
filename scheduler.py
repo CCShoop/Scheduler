@@ -112,6 +112,14 @@ RESEND_INTERVAL_HOURS: int = 24
 THREAD_AUTO_ARCHIVE_MINUTES: int = 10080
 # Discord's error code for changing a message in an archived thread
 ARCHIVED_THREAD_ERROR_CODE: int = 50083
+# How long renaming a thread is waited on, since Discord only allows two renames every 10 minutes
+# and discord.py would otherwise wait out the limit
+THREAD_RENAME_TIMEOUT_SECONDS: int = 10
+
+
+def get_thread_name(event_name: str) -> str:
+    """Gets the name of an event's thread, marked as the event's so that it doesn't look like any other thread."""
+    return f"Event: {event_name}"[:100]
 RESEND_INTERVAL: timedelta = timedelta(hours=RESEND_INTERVAL_HOURS)
 
 # Time after an occurrence's end time to cancel it if it was never started
@@ -1826,7 +1834,7 @@ class Event:
             logger.info(f"[{self}] Not starting a thread, the bot lacks Create Public Threads in #{self.text_channel.name}")
             return
         try:
-            thread = await self.text_channel.create_thread(name=self.name[:100],
+            thread = await self.text_channel.create_thread(name=get_thread_name(self.name),
                                                            type=ChannelType.public_thread,
                                                            auto_archive_duration=THREAD_AUTO_ARCHIVE_MINUTES,
                                                            reason="Thread for the event's messages.")
@@ -1858,7 +1866,7 @@ class Event:
             thread = await self.get_thread()
         if thread is None:
             return self.text_channel
-        if thread.name != self.name[:100]:
+        if thread.name != get_thread_name(self.name):
             # Scheduled again under a new name in the same thread
             await self.rename_thread()
         else:
@@ -1902,15 +1910,36 @@ class Event:
             logger.warning(f"[{self}] Failed to get its discussion thread: {e}")
         return None
 
-    async def rename_thread(self) -> None:
-        """Renames the event's discussion thread to the event's name, reopening it if it was archived for inactivity."""
+    async def rename_thread(self, name: Optional[str] = None, required: bool = False) -> None:
+        """
+        Renames the event's thread for the event's name, reopening it if it was archived for inactivity.
+
+        Arguments
+        ---------
+        name: :class:`Optional[str]`
+            The event name to name it for, the event's current name by default.
+        required: :class:`bool`
+            Whether failing to rename it raises, instead of being logged.
+
+        Raises
+        ------
+        Exception:
+            If it's required and couldn't be renamed.
+        """
         thread = await self.get_thread()
         if thread is None:
             return
         try:
-            await thread.edit(name=self.name[:100], archived=False, reason="Event renamed.")
+            await asyncio.wait_for(thread.edit(name=get_thread_name(name or self.name), archived=False, reason="Event renamed."),
+                                   timeout=THREAD_RENAME_TIMEOUT_SECONDS)
         except Exception as e:
-            logger.warning(f"[{self}] Failed to rename its discussion thread: {e}")
+            if isinstance(e, asyncio.TimeoutError):
+                problem = "Discord only allows renaming it twice every 10 minutes, try again later"
+            else:
+                problem = str(e)
+            if required:
+                raise Exception(f"the event's thread couldn't be renamed ({problem})") from e
+            logger.warning(f"[{self}] Failed to rename its thread: {problem}")
 
     async def archive_thread(self) -> None:
         """Archives the event's thread once the event is over and nothing in it can be pressed. Posting in it reopens it."""
@@ -2237,13 +2266,13 @@ class Event:
                             inline=False)
         else:
             if end_time is None and not self.started:
-                # In the description so the relative timestamp keeps updating while Discord is out of focus.
-                # The card already counts down to the start
+                # In the description so the relative timestamp keeps updating while Discord is out of focus
                 if self.mins_until_start >= 0:
                     if not card:
                         embed.description = f"Starts {print_time_until(self.start_times[0])}"
-                    elif self.description:
-                        embed.description = self.description
+                    else:
+                        # The card shows the start time and description, and "Event created" adds nothing
+                        embed.description = None
                 else:
                     embed.description = f"Scheduled start time was {print_time_until(self.start_times[0])}"
             # Event is in progress
@@ -3014,8 +3043,17 @@ class Event:
         return embed
 
     def get_after_buttons(self) -> View:
+        """Gets the Schedule Again buttons for the event's ended message, which stays classic to keep its event card."""
         if not self.after_buttons:
             self.after_buttons = AfterButtons(self)
+        return self.after_buttons
+
+    def get_cancel_buttons(self, content: str, reason: str, canceller: str) -> "LayoutAfterButtons":
+        """Gets the Schedule Again buttons laid out with the event's cancellation message."""
+        if self.after_buttons is not None and self.after_buttons in client.schedule_again_events:
+            # Classic ones from an ending can't go on a Components V2 message
+            client.schedule_again_events.remove(self.after_buttons)
+        self.after_buttons = LayoutAfterButtons(self, content=content, reason=reason, canceller=canceller)
         return self.after_buttons
 
     async def cancel(self, reason: Optional[str] = "", canceller: Optional[str] = "", schedule_again: Optional[bool] = False) -> None:
@@ -3038,12 +3076,11 @@ class Event:
         if self.on_last_occurrence:
             self.cancelled = True
         content = self.get_names_string(subscribed_only=True, mention=True)
-        embed = self.get_cancel_embed(reason, canceller)
-        buttons = self.get_after_buttons() if schedule_again and self.cancelled else None
-        if buttons:
-            buttons.message = await (await self.get_message_channel()).send(content=content, embed=embed, view=buttons)
+        if schedule_again and self.cancelled:
+            buttons = self.get_cancel_buttons(content, reason, canceller)
+            buttons.message = await (await self.get_message_channel()).send(view=buttons)
         else:
-            await (await self.get_message_channel()).send(content=content, embed=embed)
+            await (await self.get_message_channel()).send(view=laid_out(content, [self.get_cancel_embed(reason, canceller)]))
         # An event reset to scheduling after a manual cancellation can still have its event buttons message
         await self.delete_availability_message()
         await self.delete_event_buttons_message()
@@ -3198,7 +3235,7 @@ class Event:
             embed.title = "Occurrences Cancelled"
         embed.description = f"The following occurrences of {self} have been cancelled:\n"
         embed.description += "\n".join(print_date_time(cancelled_time) for cancelled_time in cancelled_times)
-        await (await self.get_message_channel()).send(content=content, embed=embed)
+        await (await self.get_message_channel()).send(view=laid_out(content, [embed]))
         logger.info(f"[{self}] Cancelled {len(cancelled_times)} occurrence(s), next starts at {self.start_times[0]}")
         # Restore availability taken by the cancelled occurrences, then take it again for the remaining ones
         availability_states = get_availability_states()
@@ -5490,9 +5527,12 @@ class JoinEventView(View):
             await self.event.update_availability_message()
 
 
-class AfterButtons(View):
+class ScheduleAgainButtons:
     """
-    Represents the buttons attached to the cancellation or event ended message.
+    The Schedule Again and Forget buttons of a finished event, shared by the classic buttons on its ended message
+    and the ones laid out with its Components V2 cancellation message.
+    Subclasses define attach_button, which puts a button on the message, and view_without_buttons,
+    what the message shows once the buttons are gone.
 
     Attributes
     ----------
@@ -5570,7 +5610,15 @@ class AfterButtons(View):
         else:
             # Saved before timeouts were deadlines, the counter was decremented every UPDATE_INTERVAL seconds
             expires_at = now() + timedelta(seconds=data["schedule_again_timeout"] * UPDATE_INTERVAL)
-        after_buttons = cls(event, expires_at=expires_at)
+        cancel_message = data.get("cancel_message")
+        if isinstance(cancel_message, dict):
+            after_buttons = LayoutAfterButtons(event,
+                                               expires_at=expires_at,
+                                               content=str(cancel_message.get("content") or ""),
+                                               reason=str(cancel_message.get("reason") or ""),
+                                               canceller=str(cancel_message.get("canceller") or ""))
+        else:
+            after_buttons = AfterButtons(event, expires_at=expires_at)
         event.after_buttons = after_buttons
         try:
             after_buttons.message = await message.edit(view=after_buttons)
@@ -5633,7 +5681,7 @@ class AfterButtons(View):
                                                                      after_buttons=self,
                                                                      title="Schedule Event Again"))
         button.callback = schedule_again_button_callback
-        self.add_item(button)
+        self.attach_button(button)
         return button
 
     def add_forget_button(self):
@@ -5658,7 +5706,7 @@ class AfterButtons(View):
                                                     delete_after=3)
             await self.remove()
         button.callback = forget_button_callback
-        self.add_item(button)
+        self.attach_button(button)
         return button
 
     async def remove(self):
@@ -5671,12 +5719,61 @@ class AfterButtons(View):
         if self.message:
             await unpin_legacy_message(self.message)
             try:
-                await self.event.edit_message(self.message, view=None)
+                await self.event.edit_message(self.message, view=self.view_without_buttons())
             except Exception as e:
                 logger.error(f"[{self}] Error in AfterButtons remove while editing message: {e}")
         # The event's thread was left open for these buttons, unless it was scheduled again into it
         if self.event not in client.events and not any(event.thread_id == self.event.thread_id for event in client.events):
             await self.event.archive_thread()
+
+
+class AfterButtons(ScheduleAgainButtons, View):
+    """The Schedule Again and Forget buttons on an event's ended message, which stays classic to keep its event card."""
+
+    def attach_button(self, button: Button) -> None:
+        self.add_item(button)
+
+    def view_without_buttons(self) -> Optional[View]:
+        return None
+
+
+class LayoutAfterButtons(ScheduleAgainButtons, LayoutView):
+    """
+    The Schedule Again and Forget buttons laid out with an event's Components V2 cancellation message.
+    What the message says is kept, so that it can be laid out again without them, or after a restart.
+
+    Attributes
+    ----------
+    content: :class:`str`
+        The mentions above the message.
+    reason: :class:`str`
+        The reason for the cancellation.
+    canceller: :class:`str`
+        The name of the canceller.
+    """
+
+    def __init__(self, event, expires_at: Optional[datetime] = None, content: str = "", reason: str = "", canceller: str = ""):
+        self.content = content
+        self.reason = reason
+        self.canceller = canceller
+        super().__init__(event, expires_at=expires_at)
+        lay_out_message(self, content=self.content, embeds=self.get_embeds(),
+                        button_rows=[[self.schedule_again_button, self.forget_button]])
+
+    def get_embeds(self) -> list[Embed]:
+        return [self.event.get_cancel_embed(self.reason, self.canceller)]
+
+    def attach_button(self, button: Button) -> None:
+        # Placed in the layout once both buttons exist
+        pass
+
+    def view_without_buttons(self) -> Optional[View]:
+        return laid_out(self.content, self.get_embeds())
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data['cancel_message'] = {'content': self.content, 'reason': self.reason, 'canceller': self.canceller}
+        return data
 
 
 class VoiceChannelPrompt(View):
@@ -5828,6 +5925,13 @@ def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_
     if footer:
         container.add_item(TextDisplay(f"-# {footer}"))
     view.add_item(container)
+
+
+def laid_out(content: str, embeds: list[Embed]) -> LayoutView:
+    """Lays out a Components V2 message without buttons, from what used to be its content and embeds."""
+    view = LayoutView(timeout=None)
+    lay_out_message(view, content=content, embeds=embeds, button_rows=[])
+    return view
 
 
 def is_layout_message(message: Message) -> bool:
@@ -6310,6 +6414,8 @@ async def edit_event(event: Event,
                                 value="The new name is the same as the old name",
                                 inline=False)
             else:
+                # Renamed first, so that the edit changes nothing if the thread can't be
+                await event.rename_thread(name, required=True)
                 # Restore under the old name before renaming, then re-remove under the new name
                 for other_event in client.events:
                     if other_event is not event:
@@ -6321,7 +6427,6 @@ async def edit_event(event: Event,
                         await scheduled_event.edit(name=event.name)
                 if event.started:
                     await event.update_voice_channel_status("Event renamed with /edit.")
-                await event.rename_thread()
                 embed.add_field(name="Name",
                                 value=f"{old_name[:20]} -> {event.get_limited_name(20)}",
                                 inline=False)

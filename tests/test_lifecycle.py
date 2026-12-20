@@ -7,7 +7,7 @@ import pytest
 from discord import ButtonStyle, DiscordServerError, EntityType, EventStatus
 
 from libs.participant import Participant, TimeBlock
-from fakes import FakeScheduledEvent, at, noop, read_json, run, write_json
+from fakes import FakeScheduledEvent, at, noop, read_json, run, write_json, sent_text, has_buttons
 import scheduler
 
 # The env fixture stubs these out, keep the real ones for tests that check message sends
@@ -530,8 +530,8 @@ class TestTimeout:
         event.timeout_at = env.sched.now() - timedelta(minutes=1)
         assert run(event.update_timeout()) is True
         assert event not in env.sched.client.events
-        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
-        assert f"Scheduling for **{event}** has expired" in env.text_channel.event_sent[-1]["embed"].fields[0].value
+        assert "## Event Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
+        assert f"Scheduling for **{event}** has expired" in sent_text(env.text_channel.event_sent[-1])
 
     def test_scheduling_embed_says_when_it_expires(self, env):
         event = env.make_event([env.make_participant("a")])
@@ -1320,7 +1320,7 @@ class TestCancelIfMissed:
         assert event.cancelled
         assert scheduled_event.deleted
         assert event not in env.sched.client.events
-        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
+        assert "## Event Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
 
     def test_cancels_only_current_occurrence_of_multi_event(self, env):
         event, scheduled_events = make_created_event(env, days=(1, 2))
@@ -1330,7 +1330,7 @@ class TestCancelIfMissed:
         assert scheduled_events[0].deleted
         assert event.scheduled_events == [scheduled_events[1]]
         assert event.start_times == [at(2, 20)]
-        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrence Cancelled"
+        assert "## Occurrence Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
 
     def test_started_occurrence_is_not_cancelled(self, env):
         event, _ = make_created_event(env, started=True)
@@ -1548,8 +1548,8 @@ class TestAutoCancelWhenAllUnsubscribed:
     def assert_cancelled_once(self, env, event):
         assert event not in env.sched.client.events
         assert len(env.text_channel.event_sent) == 1
-        assert env.text_channel.event_sent[0]["embed"].title == "Event Cancelled"
-        assert env.text_channel.event_sent[0].get("view") is None
+        assert "## Event Cancelled\n" in sent_text(env.text_channel.event_sent[0])
+        assert not has_buttons(env.text_channel.event_sent[0])
 
     def test_unsubscribe_button_path(self, env, real_availability_message):
         participants = self.unsubscribed_participants(env)
@@ -1639,13 +1639,12 @@ class TestAutoCancelWhenAllUnsubscribed:
         event, _ = make_created_event(env, participants=participants)
         run(event.update())
         self.assert_cancelled_once(env, event)
-        reason = env.text_channel.event_sent[0]["embed"].fields[0].value
-        assert reason == f"All participants left {env.text_channel.mention}."
+        assert f"**Reason for Cancellation**\nAll participants left {env.text_channel.mention}." in sent_text(env.text_channel.event_sent[0])
 
     def test_unsubscribed_reason(self, env, real_availability_message):
         event = env.make_event(self.unsubscribed_participants(env))
         run(event.create_if_possible())
-        assert env.text_channel.event_sent[0]["embed"].fields[0].value == "All participants unsubscribed."
+        assert "**Reason for Cancellation**\nAll participants unsubscribed." in sent_text(env.text_channel.event_sent[0])
 
     def test_event_buttons_unsubscribe_cancels_created_event(self, env, real_availability_message):
         participants = self.unsubscribed_participants(env)
@@ -1749,7 +1748,7 @@ class TestScheduleAgain:
     def test_cancel_has_no_buttons_by_default(self, env):
         event = env.make_event([env.make_participant("a")])
         run(event.cancel())
-        assert env.text_channel.event_sent[-1].get("view") is None
+        assert not has_buttons(env.text_channel.event_sent[-1])
         assert env.sched.client.schedule_again_events == []
 
     def test_cancel_with_schedule_again_attaches_buttons(self, env):
@@ -1760,7 +1759,7 @@ class TestScheduleAgain:
     def test_cancelling_one_occurrence_ignores_schedule_again(self, env):
         event, _ = make_created_event(env, days=(1, 2))
         run(event.cancel(schedule_again=True))
-        assert env.text_channel.event_sent[-1].get("view") is None
+        assert not has_buttons(env.text_channel.event_sent[-1])
         assert env.sched.client.schedule_again_events == []
 
     def test_cancelling_every_occurrence_passes_schedule_again(self, env):
@@ -2011,12 +2010,17 @@ class TestGeneralEmbedStartTime:
         event, _ = make_created_event(env)
         self.start_in(env, event, 60)
         embed = event.get_general_embed(card=True)
-        assert embed.description == event.scheduling_status
+        assert embed.description is None
 
-    def test_upcoming_event_with_a_card_shows_its_description(self, env):
+    def test_upcoming_event_with_a_card_leaves_its_description_to_the_card(self, env):
         event, _ = make_created_event(env, description="Bring snacks.")
         self.start_in(env, event, 60)
-        assert event.get_general_embed(card=True).description == "Bring snacks."
+        assert event.get_general_embed(card=True).description is None
+
+    def test_upcoming_event_without_a_card_says_when_it_starts_even_with_a_description(self, env):
+        event, _ = make_created_event(env, description="Bring snacks.")
+        start_timestamp = self.start_in(env, event, 60)
+        assert event.get_general_embed().description == f"Starts <t:{start_timestamp}:R>"
 
     def test_missed_start_with_a_card_still_says_when_it_was(self, env):
         event, _ = make_created_event(env)

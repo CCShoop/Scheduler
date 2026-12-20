@@ -6,7 +6,7 @@ import pytest
 from discord import EntityType, EventStatus
 
 from libs.participant import Participant, TimeBlock
-from fakes import FakeScheduledEvent, at, noop, run
+from fakes import FakeScheduledEvent, at, noop, run, sent_text
 
 class TestIntersectTimeBlocks:
     def test_returns_only_overlaps(self, env):
@@ -366,7 +366,7 @@ class TestCancelOccurrences:
         assert event.scheduled_events == [first, third]
         assert event.start_times == [first.start_time, third.start_time]
         assert event in env.sched.client.events
-        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrence Cancelled"
+        assert "## Occurrence Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
 
     def test_cancels_first_occurrence_and_keeps_lists_aligned(self, env):
         event, (first, second, third) = self.make_multi_event(env)
@@ -375,14 +375,14 @@ class TestCancelOccurrences:
         assert event.scheduled_events == [third]
         assert event.start_times == [third.start_time]
         assert event in env.sched.client.events
-        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrences Cancelled"
+        assert "## Occurrences Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
 
     def test_selecting_everything_cancels_the_event(self, env):
         event, scheduled_events = self.make_multi_event(env)
         run(event.cancel_occurrences(list(scheduled_events), reason="nope"))
         assert all(se.deleted for se in scheduled_events)
         assert event not in env.sched.client.events
-        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
+        assert "## Event Cancelled\n" in sent_text(env.text_channel.event_sent[-1])
 
     def test_started_occurrence_is_not_cancelled(self, env):
         event, (first, second, third) = self.make_multi_event(env, started=True)
