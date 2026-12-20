@@ -1280,7 +1280,11 @@ class Event:
             if len(self.scheduled_events) < len(self.start_times):
                 logger.warning(f"[{self}] {len(self.start_times) - len(self.scheduled_events)} start time(s) missing a guild event, creating")
                 async with self.create_lock:
-                    await self.make_scheduled_events()
+                    # Unless it was rescheduled while waiting
+                    if self.created:
+                        await self.make_scheduled_events()
+                if not self.created:
+                    return
             # Every guild event was deleted while the bot was offline
             if not self.scheduled_events and not self.start_times:
                 logger.warning(f"[{self}] No guild events or start times remain, removing")
@@ -1527,20 +1531,26 @@ class Event:
             self.start_times = self.start_times[:1]
 
     async def reschedule(self, rescheduler: Participant = None) -> None:
-        self.reset_timeout()
-        for scheduled_event in self.scheduled_events:
-            try:
-                if rescheduler is not None:
-                    await self.delete_guild_event(scheduled_event, reason=f"Event rescheduled by {rescheduler}.")
-                else:
-                    await self.delete_guild_event(scheduled_event, reason="Event rescheduled.")
-            except Exception as e:
-                logger.error(f"[{self}] Error cancelling guild event to reschedule: {e}")
-        self.scheduled_events.clear()
-        self.start_times.clear()
-        self.ready_to_create = False
-        self.created = False
-        self.reminder_flag = False
+        # Waits for guild events being made, which would otherwise be added after they're cleared
+        async with self.create_lock:
+            # Rescheduled by someone else meanwhile, e.g. Reschedule pressed by two people
+            if not self.created:
+                logger.info(f"[{self}] Already rescheduled")
+                return
+            self.reset_timeout()
+            for scheduled_event in self.scheduled_events:
+                try:
+                    if rescheduler is not None:
+                        await self.delete_guild_event(scheduled_event, reason=f"Event rescheduled by {rescheduler}.")
+                    else:
+                        await self.delete_guild_event(scheduled_event, reason="Event rescheduled.")
+                except Exception as e:
+                    logger.error(f"[{self}] Error cancelling guild event to reschedule: {e}")
+            self.scheduled_events.clear()
+            self.start_times.clear()
+            self.ready_to_create = False
+            self.created = False
+            self.reminder_flag = False
         if rescheduler is not None:
             rescheduler.set_no_availability()
         await self.delete_reminder_message()
@@ -1550,7 +1560,7 @@ class Event:
         else:
             await self.update_availability_message()
         # Restore removed availabilities
-        for other_event in client.events:
+        for other_event in client.events.copy():
             other_event.restore_availabilities(self)
             await other_event.update_messages()
 
@@ -1752,7 +1762,7 @@ class Event:
             buffered_end = event.start_times[0] + event.duration + buffer_time
             await event.update_event_buttons_message()
         # Disable start buttons of events scheduled for the same voice channel
-        for event in client.events:
+        for event in client.events.copy():
             if event is not self and event.created and event.shares_voice_channel(self):
                 await event.sync_start_button()
         return True
@@ -2029,6 +2039,11 @@ class Event:
         """
         if reason is None:
             reason = f"Event ended by {client.user}."
+        # Already ending or ended, e.g. End pressed by two people, or pressed as the bot ends it,
+        # which would end the next occurrence too
+        if self.ended or not self.started:
+            logger.info(f"[{self}] Not ending, it already ended, reason: {reason}")
+            return
         logger.info(f"[{self}] Ending, reason: {reason}")
         self.ended = True
         self.announce("ending")
@@ -2058,7 +2073,7 @@ class Event:
         # Clears started or removes this event, so it no longer blocks its location
         await self.prep_next_scheduled_event()
         # Re-enable start buttons of events scheduled for the same voice channel
-        for event in client.events:
+        for event in client.events.copy():
             if event is not self and event.created and event.shares_voice_channel(self):
                 await event.sync_start_button()
         # Restore availability taken by this event, then take it again for any remaining occurrences
@@ -3293,6 +3308,10 @@ class Event:
                 await self.delete_guild_event(scheduled_event, reason=f'Cancel button pressed by {canceller}: {reason}')
             except Exception as e:
                 logger.error(f'[{self}] Error in cancel_occurrences while deleting scheduled event: {e}')
+            # Found again, since occurrences ending or cancelled meanwhile move the rest up
+            if scheduled_event not in self.scheduled_events:
+                continue
+            i = self.scheduled_events.index(scheduled_event)
             self.scheduled_events.pop(i)
             if i < len(self.start_times):
                 self.start_times.pop(i)
@@ -3868,8 +3887,12 @@ class Event:
         if index == 0 and self.started:
             await self.end(reason="Event ended manually.")
             return True
-        logger.warning(f"[{self}] Recreating guild event deleted in Discord")
         async with self.create_lock:
+            # Found again, since a reschedule or another recreation while waiting changes the guild events
+            index = next((i for i, scheduled_event in enumerate(self.scheduled_events) if scheduled_event.id == guild_event_id), None)
+            if index is None or not self.created:
+                return False
+            logger.warning(f"[{self}] Recreating guild event deleted in Discord")
             # make_scheduled_events only creates trailing guild events, so later ones are recreated too
             later = self.scheduled_events[index + 1:]
             self.scheduled_events = self.scheduled_events[:index]

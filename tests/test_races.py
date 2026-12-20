@@ -131,3 +131,163 @@ class TestShutdown:
         monkeypatch.setattr(env.sched.client, "close", lambda: asyncio.sleep(0))
         run(env.sched.disable_and_close())
         assert updated == [first, second]
+
+
+def yielding(fake):
+    """Makes a fake guild event call take a moment, as Discord does, so other tasks get a turn meanwhile."""
+    async def call(*args, **kwargs):
+        await asyncio.sleep(0)
+        return await fake(*args, **kwargs)
+    return call
+
+
+class TestEndOnce:
+    def test_ending_twice_at_once_moves_past_only_one_date(self, env):
+        event, (first, second, third) = make_created_event(env, days=(1, 2, 3), started=True)
+        first.end = yielding(first.end)
+
+        async def both():
+            await asyncio.gather(event.end(reason="End pressed"), event.end(reason="Everyone left"))
+
+        run(both())
+        assert event.scheduled_events == [second, third]
+        assert event.start_times == [second.start_time, third.start_time]
+
+
+    def test_ending_again_once_it_ended_leaves_the_next_date(self, env):
+        # End pressed as the bot ends it, the press handled once the bot's ending finished
+        event, (first, second, third) = make_created_event(env, days=(1, 2, 3), started=True)
+        run(event.end(reason="Everyone left"))
+        run(event.end(reason="End pressed"))
+        assert event.scheduled_events == [second, third]
+        assert not second.deleted
+
+
+class TestRescheduleOnce:
+    def test_rescheduling_twice_at_once_reschedules_once(self, env):
+        event, (scheduled_event,) = make_created_event(env)
+        deletes = []
+        real_delete = scheduled_event.delete
+
+        async def delete(reason=None):
+            deletes.append(reason)
+            await asyncio.sleep(0)
+            await real_delete(reason=reason)
+
+        scheduled_event.delete = delete
+
+        async def both():
+            await asyncio.gather(event.reschedule(), event.reschedule())
+
+        run(both())
+        assert len(deletes) == 1
+        assert not event.created and event.scheduled_events == []
+
+    def test_rescheduling_waits_for_missing_guild_events_being_made(self, env):
+        event, (first, _) = make_created_event(env, days=(1, 2))
+        # The second date's guild event is missing, e.g. the bot shut down partway through making them
+        event.scheduled_events = [first]
+        env.guild.created.append(first)
+
+        async def both():
+            # The update loop makes it, which takes Discord a moment, while Reschedule is pressed
+            await asyncio.gather(event.update(), event.reschedule())
+
+        run(both())
+        assert not event.created
+        assert event.scheduled_events == [] and event.start_times == []
+        assert all(guild_event.deleted for guild_event in env.guild.created)
+
+    def test_missing_guild_events_arent_made_after_a_reschedule_that_got_there_first(self, env):
+        event, (first, second) = make_created_event(env, days=(1, 2))
+        first.delete = yielding(first.delete)
+        event.scheduled_events = [first]
+        env.guild.created.append(first)
+
+        async def both():
+            await asyncio.gather(event.reschedule(), event.update())
+
+        run(both())
+        assert not event.created and event.scheduled_events == []
+        assert all(guild_event.deleted for guild_event in env.guild.created)
+
+    def test_recreating_a_deleted_guild_event_after_a_reschedule_does_nothing(self, env):
+        event, (first, second) = make_created_event(env, days=(1, 2))
+        first.delete = yielding(first.delete)
+        second.delete = yielding(second.delete)
+
+        async def both():
+            # Deleted in Discord as Reschedule is pressed, which gets the lock first
+            reschedule = asyncio.ensure_future(event.reschedule())
+            await asyncio.sleep(0)
+            recreated = await event.recreate_guild_event(second.id)
+            await reschedule
+            return recreated
+
+        assert run(both()) is False
+        assert not event.created and event.scheduled_events == []
+        assert env.guild.created == []
+
+
+class TestCancellingDatesAtOnce:
+    def test_each_cancels_the_date_it_chose(self, env, monkeypatch):
+        event, dates = make_created_event(env, days=(1, 2, 3, 4))
+        first, second, third, fourth = dates
+        second.delete = yielding(second.delete)
+        # Slower, so the other cancellation finishes first
+        third.delete = yielding(yielding(third.delete))
+
+        async def both():
+            # Two people each cancel a date, the second one's finishing first
+            await asyncio.gather(event.cancel_occurrences([third], reason="busy", canceller="a"),
+                                 event.cancel_occurrences([second], reason="away", canceller="b"))
+
+        run(both())
+        assert event.scheduled_events == [first, fourth]
+        assert event.start_times == [first.start_time, fourth.start_time]
+        assert second.deleted and third.deleted and not fourth.deleted
+
+    def test_the_same_date_cancelled_by_two_people_at_once(self, env):
+        event, (first, second, third) = make_created_event(env, days=(1, 2, 3))
+        second.delete = yielding(second.delete)
+
+        async def both():
+            await asyncio.gather(event.cancel_occurrences([second], reason="busy", canceller="a"),
+                                 event.cancel_occurrences([second], reason="away", canceller="b"))
+
+        run(both())
+        assert event.scheduled_events == [first, third]
+        assert event.start_times == [first.start_time, third.start_time]
+
+    def test_a_date_that_ended_meanwhile_isnt_cancelled_by_position(self, env):
+        event, (first, second, third) = make_created_event(env, days=(1, 2, 3), started=True)
+        third.delete = yielding(third.delete)
+
+        async def both():
+            cancel = asyncio.ensure_future(event.cancel_occurrences([third], reason="busy", canceller="a"))
+            await asyncio.sleep(0)
+            # The first date ends while the third is being deleted, moving the rest up
+            await event.end()
+            await cancel
+
+        run(both())
+        assert event.scheduled_events == [second]
+        assert event.start_times == [second.start_time]
+
+
+class TestLoopsOverEvents:
+    def test_ending_updates_every_other_event_even_if_one_is_removed_meanwhile(self, env, monkeypatch):
+        event, _ = make_created_event(env, started=True)
+        others = [make_created_event(env)[0] for _ in range(2)]
+        synced = []
+
+        async def sync_start_button(other):
+            synced.append(other)
+            # e.g. Forget pressed on another event meanwhile
+            if other is others[0] and other in env.sched.client.events:
+                env.sched.client.events.remove(other)
+
+        monkeypatch.setattr(env.sched.Event, "sync_start_button", sync_start_button)
+        monkeypatch.setattr(env.sched.Event, "shares_voice_channel", lambda self, other: True)
+        run(event.end())
+        assert synced == others
