@@ -1079,6 +1079,8 @@ class Event:
         The rescheduler's member id while they are an unresolved participant, otherwise 0.
     blocked_users: :class:`Optional[list[Participant]]`
         Non-participants blocked from the event's buttons, until their blocked_until.
+    last_pinged_id: :class:`Optional[int]`
+        Member id of the last participant reminded that everyone is waiting on them, until they answer.
     """
 
     def __init__(self,
@@ -1120,6 +1122,7 @@ class Event:
                  unresolved_scheduler_id: Optional[int] = 0,
                  unresolved_rescheduler_id: Optional[int] = 0,
                  blocked_users: Optional[list[Participant]] = None,
+                 last_pinged_id: Optional[int] = None,
                  event_id: Optional[str] = None) -> None:
         # Names can repeat, so this tells events apart, e.g. in dropdowns
         self.id: str = event_id or uuid.uuid4().hex
@@ -1201,6 +1204,8 @@ class Event:
         # Participants left without availability by expiry or another event, to be told on the next update
         self.expired_participants: list[Participant] = []
         self.blocked_users: list[Participant] = blocked_users or []
+        # Reminded once until they answer, however often others' input leaves them last
+        self.last_pinged_id: Optional[int] = last_pinged_id
 
     async def update(self) -> None:
         """
@@ -1232,6 +1237,7 @@ class Event:
                 if participant.member in self.text_channel.members:
                     keep_participants.append(participant)
             self.participants = keep_participants
+        self.forget_answered_ping()
         # Wait for a new voice channel to be chosen or the event to be cancelled
         if self.voice_channel_missing:
             if self.created and await self.drop_missed_start_times():
@@ -1634,7 +1640,8 @@ class Event:
         self.reminder_message = await channel.send(content=content, embed=embed, reference=reference)
 
     async def ping_last_participant(self, exclude: Optional[list[Participant]] = None) -> None:
-        """If one subscribed and unanswered person is remaining, send them a DM."""
+        """If one subscribed and unanswered person is remaining, send them a DM, once until they answer."""
+        self.forget_answered_ping()
         if self.created or self.started or self.ended \
                 or self.availability_message is None or len(self.participants) == 1:
             return
@@ -1645,7 +1652,10 @@ class Event:
                len(exclude) > 0 and \
                any(participant.member.id == unanswered_participant.member.id for participant in exclude):
                 return
+            if unanswered_participant.member.id == self.last_pinged_id:
+                return
             if unanswered_participant.subscribed and unanswered_participant.note == "":
+                self.last_pinged_id = unanswered_participant.member.id
                 desc = "Remember to respond with your availability, or at least a note...\nEveryone else is waiting for you!"
                 embed = Embed(title=self.get_limited_name(256),
                               description=desc,
@@ -1655,6 +1665,14 @@ class Event:
                     await unanswered_participant.member.send(content=f"Waiting on you for {self}", embed=embed)
                 except Exception as e:
                     logger.warning(f"[{self}] Could not remind {unanswered_participant.name} to respond: {e}")
+
+    def forget_answered_ping(self) -> None:
+        """Forgets the last participant reminded to respond once they've answered or left, so they can be reminded again later."""
+        if self.last_pinged_id is None:
+            return
+        participant = self.find_participant(self.last_pinged_id)
+        if participant is None or participant.answered or not participant.subscribed:
+            self.last_pinged_id = None
 
     async def update_reminder_message(self) -> None:
         if self.reminder_message is not None:
@@ -1916,10 +1934,11 @@ class Event:
         """
         Adds the participants the bot hasn't added to the event's thread yet, so it shows under the text channel for them.
         Each is added once, so people who leave the thread stay out of it. Adding someone doesn't notify them.
+        Unsubscribed participants aren't added until they resubscribe.
         """
         for participant in self.participants:
             member = participant.member
-            if participant.is_bot or member is None or member.id in self.thread_member_ids:
+            if participant.is_bot or not participant.subscribed or member is None or member.id in self.thread_member_ids:
                 continue
             # Tried once, so a failure isn't retried on every update; they can still join it themselves
             self.thread_member_ids.add(member.id)
@@ -4454,7 +4473,9 @@ class Event:
             unresolved_participants=event_unresolved_participants,
             unresolved_scheduler_id=data["scheduler_id"],
             unresolved_rescheduler_id=data["rescheduler_id"],
-            blocked_users=event_blocked_users
+            blocked_users=event_blocked_users,
+            # Missing from data saved before reminders were tracked
+            last_pinged_id=data["last_pinged_id"] if isinstance(data.get("last_pinged_id"), int) else None
         )
         # Participants added from the text channel when none were saved
         for participant in event.participants:
@@ -4567,7 +4588,8 @@ class Event:
             'thread_member_ids': sorted(self.thread_member_ids),
             'started_at': self.started_at.isoformat() if self.started_at is not None else None,
             'voice_channel_prompt_message_id': voice_channel_prompt_message_id,
-            'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)]
+            'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)],
+            'last_pinged_id': self.last_pinged_id
         }
 
     def __repr__(self) -> str:

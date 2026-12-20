@@ -632,6 +632,16 @@ class TestAddingParticipants:
         thread = run(event.get_message_channel())
         assert len(thread.added_users) == 2
 
+    def test_unsubscribed_participants_are_added_only_once_they_resubscribe(self, env):
+        event, (a, b) = self.make(env)
+        b.subscribed = False
+        thread = run(event.get_message_channel())
+        assert thread.added_users == [a.member]
+        assert event.thread_member_ids == {a.member.id}
+        b.subscribed = True
+        run(event.get_message_channel())
+        assert thread.added_users == [a.member, b.member]
+
     def test_people_who_join_later_are_added(self, env):
         event, _ = self.make(env, "a")
         thread = run(event.get_message_channel())

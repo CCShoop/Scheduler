@@ -357,6 +357,20 @@ class TimeBlock():
         return f'{print_date_time(self.start_time)} - {print_time(self.end_time)}'
 
 
+def subtract_timeblock(timeblocks: list[TimeBlock], timeblock: TimeBlock) -> list[TimeBlock]:
+    """Gets the timeblocks with the parts overlapping the timeblock cut out."""
+    remaining = []
+    for tb in timeblocks:
+        if tb.overlaps_with(timeblock):
+            if tb.start_time < timeblock.start_time:
+                remaining.append(TimeBlock(start_time=tb.start_time, end_time=timeblock.start_time))
+            if timeblock.end_time < tb.end_time:
+                remaining.append(TimeBlock(start_time=timeblock.end_time, end_time=tb.end_time))
+        else:
+            remaining.append(tb)
+    return remaining
+
+
 class RemovedTime:
     """
     Represents a combination of event name and timeblock
@@ -557,6 +571,12 @@ class Participant:
             self.availability.clear()
         else:
             self.availability = [tb for tb in self.availability if tb.start_time.date() != date]
+        # Times other events took are forgotten too, or restoring them would bring the cleared availability back
+        for removed_time in self.removed_times:
+            if date is None:
+                removed_time.removed_timeblocks = []
+            else:
+                removed_time.removed_timeblocks = [tb for tb in removed_time.removed_timeblocks if tb.start_time.date() != date]
         # Unanswered here rather than by a later confirm_answered(), which would take it as expiry
         if not self.availability:
             self.answered = False
@@ -569,7 +589,11 @@ class Participant:
         self.full_availability_flag = False
         today = datetime.now().astimezone()
         start_time = to_local(datetime(today.year, today.month, today.day))
-        self.remove_from_availability(TimeBlock(start_time, self.get_full_availability_end(today)))
+        cleared = TimeBlock(start_time, self.get_full_availability_end(today))
+        self.remove_from_availability(cleared)
+        # Times other events took are forgotten too, or restoring them would bring the cleared availability back
+        for removed_time in self.removed_times:
+            removed_time.removed_timeblocks = subtract_timeblock(removed_time.removed_timeblocks, cleared)
         # Unanswered here rather than by a later confirm_answered(), which would take it as expiry
         if not self.availability:
             self.answered = False
@@ -807,18 +831,7 @@ class Participant:
 
     def remove_from_availability(self, timeblock: TimeBlock) -> None:
         """Removes a timeblock from availability."""
-        new_availability = []
-        for tb in self.availability:
-            if tb.overlaps_with(timeblock):
-                if tb.start_time < timeblock.start_time:
-                    new_availability.append(TimeBlock(start_time=tb.start_time,
-                                                      end_time=timeblock.start_time))
-                if timeblock.end_time < tb.end_time:
-                    new_availability.append(TimeBlock(start_time=timeblock.end_time,
-                                                      end_time=tb.end_time))
-            else:
-                new_availability.append(tb)
-        self.availability = new_availability
+        self.availability = subtract_timeblock(self.availability, timeblock)
 
     def remove_availability_for_event(self, event_name: str, event_timeblocks: list[TimeBlock]) -> None:
         """

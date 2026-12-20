@@ -1434,6 +1434,62 @@ class TestPingLastParticipant:
         run(event.ping_last_participant())
         assert len(sent) == 1
 
+    def make_waiting_event(self, env):
+        a = env.make_participant("a", [TimeBlock(at(1, 18), at(1, 23))])
+        b = env.make_participant("b", [TimeBlock(at(1, 18), at(1, 23))])
+        c = env.make_participant("c")
+        sent = []
+
+        async def send(**kwargs):
+            sent.append(kwargs)
+
+        c.member.send = send
+        event = env.make_event([a, b, c])
+        event.availability_message = SimpleNamespace(jump_url="https://discord.com/channels/5/6/7")
+        return event, b, c, sent
+
+    def test_others_entering_availability_again_does_not_remind_again(self, env):
+        event, _, _, sent = self.make_waiting_event(env)
+        run(event.ping_last_participant())
+        run(event.ping_last_participant())
+        assert len(sent) == 1
+
+    def test_second_to_last_unanswering_and_answering_again_does_not_remind_again(self, env):
+        event, b, _, sent = self.make_waiting_event(env)
+        run(event.ping_last_participant())
+        b.set_no_availability()
+        run(event.ping_last_participant())
+        b.add_to_availability(TimeBlock(at(1, 18), at(1, 23)))
+        run(event.ping_last_participant())
+        assert len(sent) == 1
+
+    def test_reminds_again_after_answering_and_being_last_again(self, env):
+        event, _, c, sent = self.make_waiting_event(env)
+        run(event.ping_last_participant())
+        c.add_to_availability(TimeBlock(at(1, 18), at(1, 23)))
+        # Their own input, which leaves nobody unanswered
+        run(event.ping_last_participant(exclude=[c]))
+        assert event.last_pinged_id is None
+        c.set_no_availability()
+        run(event.ping_last_participant())
+        assert len(sent) == 2
+
+    def test_participant_with_a_note_is_not_counted_as_reminded(self, env):
+        event, _, c, sent = self.make_waiting_event(env)
+        c.note = "maybe"
+        run(event.ping_last_participant())
+        assert sent == [] and event.last_pinged_id is None
+        c.note = ""
+        run(event.ping_last_participant())
+        assert len(sent) == 1
+
+    def test_reminded_participant_leaving_is_forgotten(self, env):
+        event, _, c, _ = self.make_waiting_event(env)
+        run(event.ping_last_participant())
+        event.participants.remove(c)
+        event.forget_answered_ping()
+        assert event.last_pinged_id is None
+
 
 class TestBackToBackStart:
     """A participant of both events can end the active event in a voice channel to start the one right after it."""

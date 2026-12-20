@@ -335,6 +335,26 @@ class TestUpdate:
         assert not a.answered
         assert sent == []
 
+    def test_clearing_availability_another_event_took_part_of_sends_no_dm(self, env):
+        """The availability modal re-takes created events' times after every submission"""
+        a = env.make_participant("a", [TimeBlock(at(1, 20), at(1, 23))])
+        event = env.make_event([a, env.make_participant("b")])
+        a_in_other = Participant(member=a.member, availability=[TimeBlock(at(1, 20), at(1, 23))])
+        env.make_event([a_in_other], created=True, start_times=[at(1, 20)])
+        env.sched.remove_times_from_availabilities_for_events()
+        assert a.removed_times[0].removed_timeblocks
+        sent = []
+
+        async def send(**kwargs):
+            sent.append(kwargs["embed"])
+
+        a.member.send = send
+        a.set_no_availability()
+        env.sched.remove_times_from_availabilities_for_events()
+        assert not a.answered
+        run(event.update())
+        assert sent == []
+
     def test_removes_participants_who_left_the_text_channel(self, env):
         a = env.make_participant("a")
         b = env.make_participant("b")
@@ -523,6 +543,19 @@ class TestPersistence:
         assert loaded.start_times == event.start_times
         assert loaded.scheduled_events == event.scheduled_events
         assert [p.member for p in loaded.participants] == [a.member]
+
+    def test_round_trips_last_pinged_id(self, env, monkeypatch):
+        b = env.make_participant("b")
+        event = env.make_event([env.make_participant("a"), b])
+        event.last_pinged_id = b.member.id
+        loaded = self.load(env, monkeypatch, self.save_data(env, event))
+        assert loaded.last_pinged_id == b.member.id
+
+    def test_data_without_last_pinged_id_has_none(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")])
+        data = self.save_data(env, event)
+        del data["last_pinged_id"]
+        assert self.load(env, monkeypatch, data).last_pinged_id is None
 
     def test_round_trips_id(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")])
