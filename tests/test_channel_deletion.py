@@ -378,7 +378,7 @@ class TestDeletedVoiceChannelPromptMessage:
     def test_first_prompt_mentions_participants(self, env):
         event = self.make_waiting(env)
         (prompt,) = self.prompts(env)
-        assert prompt["content"] == event.get_names_string(subscribed_only=True, mention=True)
+        assert prompt["content"] == f"Voice channel deleted for {event}\n" + event.get_names_string(subscribed_only=True, mention=True).strip()
 
     def test_deleted_message_is_resent_quietly_at_the_next_check(self, env, monkeypatch):
         event = self.make_waiting(env)
@@ -390,7 +390,8 @@ class TestDeletedVoiceChannelPromptMessage:
         event.voice_channel_prompt_checked_at -= env.sched.VOICE_CHANNEL_PROMPT_CHECK_INTERVAL
         run(event.update())
         prompts = self.prompts(env)
-        assert len(prompts) == 2 and prompts[-1]["content"] is None
+        # Says what it's about, without mentioning anyone again
+        assert len(prompts) == 2 and prompts[-1]["content"] == f"Voice channel deleted for {event}"
         assert event.voice_channel_prompt.message is not old_message
 
     def test_existing_message_is_kept(self, env):
@@ -418,7 +419,7 @@ class TestDeletedVoiceChannelPromptMessage:
         delete_channel(env, env.voice_channel)
         add_voice_channel(env)
         run(event.update())
-        assert self.prompts(env)[-1]["content"] is None
+        assert self.prompts(env)[-1]["content"] == f"Voice channel deleted for {event}"
 
 
 class TestMissedWhileWaitingForAVoiceChannel:

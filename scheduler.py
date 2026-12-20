@@ -1565,8 +1565,18 @@ class Event:
             return content
         return f"{content}\n{url}" if content else url
 
+    @staticmethod
+    def lead_with(lead: str, text: str) -> str:
+        """
+        Puts what a message is about before the rest of its content, usually mentions,
+        since a push notification's preview only shows the start of the content.
+        """
+        text = text.strip()
+        return f"{lead}\n{text}" if text else lead
+
     def get_reminder_message_content(self) -> str:
-        return self.add_guild_event_url(self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True))
+        mentions = self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
+        return self.add_guild_event_url(self.lead_with(f"Reminder: {self} starts soon", mentions))
 
     def get_reminder_message_embed(self) -> Embed:
         start_timestamp = int(self.start_times[0].timestamp())
@@ -1618,7 +1628,7 @@ class Event:
                               url=self.availability_message.jump_url)
                 # Their DMs may be closed, which mustn't fail the input of whoever answered
                 try:
-                    await unanswered_participant.member.send(embed=embed)
+                    await unanswered_participant.member.send(content=f"Waiting on you for {self}", embed=embed)
                 except Exception as e:
                     logger.warning(f"[{self}] Could not remind {unanswered_participant.name} to respond: {e}")
 
@@ -2806,23 +2816,23 @@ class Event:
         Returns
         -------
         output: :class:`str`
-            The content string for the availability message.
+            The content string for the availability message, starting with what it's about for notifications.
         """
-        output = ""
+        output = f"Scheduling {self}"
         if not self.everyone_answered:
             mentions = self.get_names_string(subscribed_only=True, unanswered_only=True, mention=True)
             if mentions.strip() == "" and self.multi_event and self.input_timer_running:
-                output += f"\n\nWaiting {AVAILABILITY_COOLDOWN_SECONDS} second"
+                output += f"\nWaiting {AVAILABILITY_COOLDOWN_SECONDS} second"
                 if AVAILABILITY_COOLDOWN_SECONDS != 1:
                     output += "s"
                 output += " for additional multi event availabilities."
             else:
-                output += f"\n\nWaiting for a response from:\n{mentions}"
+                output += f"\nWaiting for a response from:\n{mentions}"
         elif self.scheduling_status == "No common availability":
             mentions = self.get_names_string(subscribed_only=True, mention=True)
-            output += f"\n\nWaiting for additional availability from:\n{mentions}"
+            output += f"\nWaiting for additional availability from:\n{mentions}"
         else:
-            output += "\n\nEveryone has responded."
+            output += "\nEveryone has responded."
         return output
 
     def get_availability_request_embeds(self) -> list[Embed]:
@@ -2885,13 +2895,15 @@ class Event:
         content: :class:`str`
             The content for the event buttons message.
         """
-        if not self.started:
-            if self.reminder_flag:
-                content = self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
-            else:
-                content = self.get_names_string(subscribed_only=True, mention=True)
+        if end_time is not None:
+            content = f"Ended {self}"
+        elif self.started:
+            content = f"Started {self}"
+        elif self.reminder_flag:
+            content = self.lead_with(f"Created {self}",
+                                     self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True))
         else:
-            content = ""
+            content = self.lead_with(f"Created {self}", self.get_names_string(subscribed_only=True, mention=True))
         return self.add_guild_event_url(content)
 
     def get_event_buttons_message_embeds(self, end_time: Optional[datetime] = None) -> list[Embed]:
@@ -3087,7 +3099,7 @@ class Event:
         # Set before any awaits so concurrent callbacks and the update loop see it
         if self.on_last_occurrence:
             self.cancelled = True
-        content = self.get_names_string(subscribed_only=True, mention=True)
+        content = self.lead_with(f"Cancelled {self}", self.get_names_string(subscribed_only=True, mention=True))
         if schedule_again and self.cancelled:
             buttons = self.get_cancel_buttons(content, reason, canceller)
             buttons.message = await (await self.get_message_channel()).send(view=buttons)
@@ -3239,7 +3251,8 @@ class Event:
         if 0 in indices:
             await self.delete_reminder_message()
             self.reminder_flag = bool(self.start_times[0] < (now() + timedelta(minutes=REMINDER_TIME_MINUTES)))
-        content = self.get_names_string(subscribed_only=True, mention=True)
+        dates = "a date" if len(cancelled_times) == 1 else f"{len(cancelled_times)} dates"
+        content = self.lead_with(f"Cancelled {dates} of {self}", self.get_names_string(subscribed_only=True, mention=True))
         embed = self.get_cancel_embed(reason, canceller)
         if len(cancelled_times) == 1:
             embed.title = "Occurrence Cancelled"
@@ -3371,9 +3384,10 @@ class Event:
         embed = Embed(title="Voice Channel Deleted",
                       description=f"The {kind} for **{self}** has been deleted.\n{instructions}",
                       color=Color.orange())
-        prompt.message = await (await self.get_message_channel()).send(content=self.get_names_string(subscribed_only=True, mention=True) if mention else None,
-                                                      embed=embed,
-                                                      view=prompt)
+        mentions = self.get_names_string(subscribed_only=True, mention=True) if mention else ""
+        prompt.message = await (await self.get_message_channel()).send(content=self.lead_with(f"Voice channel deleted for {self}", mentions),
+                                                                       embed=embed,
+                                                                       view=prompt)
         self.voice_channel_prompt = prompt
         self.voice_channel_prompt_checked_at = now()
         logger.info(f"[{self}] Sent voice channel prompt")
@@ -3602,7 +3616,7 @@ class Event:
                           description="Your availability has expired or was taken by another event.",
                           url=self.availability_message.jump_url if self.availability_message else None)
             try:
-                await participant.member.send(embed=embed)
+                await participant.member.send(content=f"Your availability for {self} expired", embed=embed)
             except Exception as e:
                 logger.error(f"[{self}] Failed to send expired availability message to {participant.name}: {e}")
 

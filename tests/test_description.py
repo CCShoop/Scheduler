@@ -28,10 +28,10 @@ class TestGuildEventLink:
         assert content.endswith(f"\n{scheduled_events[0].url}")
         assert scheduled_events[1].url not in content
 
-    def test_started_event_has_only_the_link(self, env):
+    def test_started_event_says_so_above_the_link(self, env):
         event, scheduled_events = make_created_event(env)
         event.started = True
-        assert event.get_event_buttons_message_content() == scheduled_events[0].url
+        assert event.get_event_buttons_message_content() == f"Started {event}\n{scheduled_events[0].url}"
 
     def test_no_link_before_creation(self, env):
         event = env.make_event([env.make_participant("a")])
