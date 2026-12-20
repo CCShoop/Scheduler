@@ -530,8 +530,8 @@ class TestTimeout:
         event.timeout_at = env.sched.now() - timedelta(minutes=1)
         assert run(event.update_timeout()) is True
         assert event not in env.sched.client.events
-        assert env.text_channel.sent[-1]["embed"].title == "Event Cancelled"
-        assert f"Scheduling for **{event}** has expired" in env.text_channel.sent[-1]["embed"].fields[0].value
+        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
+        assert f"Scheduling for **{event}** has expired" in env.text_channel.event_sent[-1]["embed"].fields[0].value
 
     def test_scheduling_embed_says_when_it_expires(self, env):
         event = env.make_event([env.make_participant("a")])
@@ -542,7 +542,7 @@ class TestTimeout:
         event = env.make_event([env.make_participant("a")])
         event.timeout_at = env.sched.now() - timedelta(minutes=1)
         run(event.update_timeout())
-        assert env.text_channel.sent[-1]["view"] is event.after_buttons
+        assert env.text_channel.event_sent[-1]["view"] is event.after_buttons
         assert event.after_buttons in env.sched.client.schedule_again_events
 
     def test_resends_availability_message_after_interval(self, env, monkeypatch):
@@ -1227,7 +1227,7 @@ class TestUpdateWhileCreated:
         run(event.update())
         assert event.reminder_flag
         assert event.reminder_message is not None
-        embed = env.text_channel.sent[-1]["embed"]
+        embed = env.text_channel.event_sent[-1]["embed"]
         assert embed.title == "Event Reminder!"
         start_timestamp = int(event.start_times[0].timestamp())
         assert f"<t:{start_timestamp}:R>" in embed.description
@@ -1320,7 +1320,7 @@ class TestCancelIfMissed:
         assert event.cancelled
         assert scheduled_event.deleted
         assert event not in env.sched.client.events
-        assert env.text_channel.sent[-1]["embed"].title == "Event Cancelled"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
 
     def test_cancels_only_current_occurrence_of_multi_event(self, env):
         event, scheduled_events = make_created_event(env, days=(1, 2))
@@ -1330,7 +1330,7 @@ class TestCancelIfMissed:
         assert scheduled_events[0].deleted
         assert event.scheduled_events == [scheduled_events[1]]
         assert event.start_times == [at(2, 20)]
-        assert env.text_channel.sent[-1]["embed"].title == "Occurrence Cancelled"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrence Cancelled"
 
     def test_started_occurrence_is_not_cancelled(self, env):
         event, _ = make_created_event(env, started=True)
@@ -1547,9 +1547,9 @@ class TestAutoCancelWhenAllUnsubscribed:
 
     def assert_cancelled_once(self, env, event):
         assert event not in env.sched.client.events
-        assert len(env.text_channel.sent) == 1
-        assert env.text_channel.sent[0]["embed"].title == "Event Cancelled"
-        assert env.text_channel.sent[0].get("view") is None
+        assert len(env.text_channel.event_sent) == 1
+        assert env.text_channel.event_sent[0]["embed"].title == "Event Cancelled"
+        assert env.text_channel.event_sent[0].get("view") is None
 
     def test_unsubscribe_button_path(self, env, real_availability_message):
         participants = self.unsubscribed_participants(env)
@@ -1639,13 +1639,13 @@ class TestAutoCancelWhenAllUnsubscribed:
         event, _ = make_created_event(env, participants=participants)
         run(event.update())
         self.assert_cancelled_once(env, event)
-        reason = env.text_channel.sent[0]["embed"].fields[0].value
+        reason = env.text_channel.event_sent[0]["embed"].fields[0].value
         assert reason == f"All participants left {env.text_channel.mention}."
 
     def test_unsubscribed_reason(self, env, real_availability_message):
         event = env.make_event(self.unsubscribed_participants(env))
         run(event.create_if_possible())
-        assert env.text_channel.sent[0]["embed"].fields[0].value == "All participants unsubscribed."
+        assert env.text_channel.event_sent[0]["embed"].fields[0].value == "All participants unsubscribed."
 
     def test_event_buttons_unsubscribe_cancels_created_event(self, env, real_availability_message):
         participants = self.unsubscribed_participants(env)
@@ -1669,7 +1669,7 @@ class TestAutoCancelWhenAllUnsubscribed:
 
         async def click():
             buttons = env.sched.AvailabilityButtons(event)
-            unsub_button = next(item for item in buttons.children if getattr(item, "label", None) == buttons.unsub_label)
+            unsub_button = next(item for item in buttons.walk_children() if getattr(item, "label", None) == buttons.unsub_label)
             await unsub_button.callback(interaction)
 
         run(click())
@@ -1749,25 +1749,25 @@ class TestScheduleAgain:
     def test_cancel_has_no_buttons_by_default(self, env):
         event = env.make_event([env.make_participant("a")])
         run(event.cancel())
-        assert env.text_channel.sent[-1].get("view") is None
+        assert env.text_channel.event_sent[-1].get("view") is None
         assert env.sched.client.schedule_again_events == []
 
     def test_cancel_with_schedule_again_attaches_buttons(self, env):
         event, after_buttons = self.cancel_with_schedule_again(env)
-        assert env.text_channel.sent[-1]["view"] is after_buttons
+        assert env.text_channel.event_sent[-1]["view"] is after_buttons
         assert after_buttons.message is not None
 
     def test_cancelling_one_occurrence_ignores_schedule_again(self, env):
         event, _ = make_created_event(env, days=(1, 2))
         run(event.cancel(schedule_again=True))
-        assert env.text_channel.sent[-1].get("view") is None
+        assert env.text_channel.event_sent[-1].get("view") is None
         assert env.sched.client.schedule_again_events == []
 
     def test_cancelling_every_occurrence_passes_schedule_again(self, env):
         event, scheduled_events = make_created_event(env, days=(1, 2, 3))
         run(event.cancel_occurrences(list(scheduled_events), schedule_again=True))
         (after_buttons,) = env.sched.client.schedule_again_events
-        assert env.text_channel.sent[-1]["view"] is after_buttons
+        assert env.text_channel.event_sent[-1]["view"] is after_buttons
 
     def test_saved_like_a_normal_event(self, env):
         event, after_buttons = self.cancel_with_schedule_again(env)
@@ -1897,12 +1897,12 @@ class TestScheduleAgainParticipantsOnly:
         run(after_buttons.schedule_again_button.callback(interaction))
         (kind, kwargs), = interaction.responses
         assert kwargs["content"] == f"You aren't a participant of {event}. Join it, then press Schedule Again again."
-        sent_before = len(env.text_channel.sent)
+        sent_before = len(env.text_channel.event_sent)
         join = FakeInteraction(outsider)
         run(kwargs["view"].join_button_callback(join))
         assert event.is_participant(outsider)
         assert join.responses[0][1]["content"] == f"You joined {event}. Press Schedule Again again."
-        assert len(env.text_channel.sent) == sent_before
+        assert len(env.text_channel.event_sent) == sent_before
         assert env.update_availability_message_calls == []
 
     def test_join_after_buttons_expired_says_so(self, env):
@@ -2007,6 +2007,23 @@ class TestGeneralEmbedStartTime:
         assert embed.description == f"Starts <t:{start_timestamp}:R>"
         assert "Starts" not in self.field_names(embed)
 
+    def test_upcoming_event_with_a_card_leaves_it_to_the_card(self, env):
+        event, _ = make_created_event(env)
+        self.start_in(env, event, 60)
+        embed = event.get_general_embed(card=True)
+        assert embed.description == event.scheduling_status
+
+    def test_upcoming_event_with_a_card_shows_its_description(self, env):
+        event, _ = make_created_event(env, description="Bring snacks.")
+        self.start_in(env, event, 60)
+        assert event.get_general_embed(card=True).description == "Bring snacks."
+
+    def test_missed_start_with_a_card_still_says_when_it_was(self, env):
+        event, _ = make_created_event(env)
+        start_timestamp = self.start_in(env, event, -30)
+        embed = event.get_general_embed(card=True)
+        assert embed.description == f"Scheduled start time was <t:{start_timestamp}:R>"
+
     def test_event_starting_within_a_minute_still_says_when_it_starts(self, env):
         event, _ = make_created_event(env)
         start_timestamp = self.start_in(env, event, 0.5)
@@ -2055,3 +2072,136 @@ class TestGeneralEmbedStartTime:
         embed = event.get_general_embed(end_time=env.sched.now())
         assert embed.description == event.scheduling_status
         assert "Ended" in self.field_names(embed)
+
+
+class TestShutdownWaitsForUpdates:
+    @pytest.fixture
+    def order(self, env, monkeypatch):
+        order = []
+        # A fresh lock, since a lock waited on is tied to the event loop of the test that waited
+        monkeypatch.setattr(env.sched, "update_lock", env.sched.asyncio.Lock())
+
+        async def update_pass():
+            order.append("pass started")
+            await env.sched.asyncio.sleep(0.01)
+            order.append("pass finished")
+
+        async def disable_and_close():
+            order.append("disabled")
+
+        monkeypatch.setattr(env.sched, "update_once", update_pass)
+        monkeypatch.setattr(env.sched, "disable_and_close", disable_and_close)
+        return order
+
+    def test_shutdown_waits_for_a_pass_in_progress(self, env, monkeypatch, order):
+        monkeypatch.setattr(env.sched.client, "is_closed", lambda: False)
+
+        async def go():
+            update_pass = env.sched.asyncio.create_task(env.sched.update.coro())
+            await env.sched.asyncio.sleep(0)
+            await env.sched.cleanup()
+            await update_pass
+
+        run(go())
+        assert order == ["pass started", "pass finished", "disabled"]
+
+    def test_a_pass_after_closing_does_nothing(self, env, monkeypatch, order):
+        monkeypatch.setattr(env.sched.client, "is_closed", lambda: True)
+        run(env.sched.update.coro())
+        assert order == []
+
+
+class TestStartMovesGuildEventEndTime:
+    def started_early(self, env, minutes_early=30, end_time="scheduled"):
+        event, (scheduled_event,) = make_created_event(env)
+        event.start_times[0] = env.sched.now() + timedelta(minutes=minutes_early)
+        if end_time == "scheduled":
+            scheduled_event.kwargs["end_time"] = event.start_times[0] + event.scheduled_duration
+        else:
+            scheduled_event.kwargs["end_time"] = end_time
+        return event, scheduled_event
+
+    def end_time_edits(self, scheduled_event):
+        return [edit["end_time"] for edit in scheduled_event.edits if "end_time" in edit]
+
+    def test_started_early_moves_the_end_time_to_follow_the_start(self, env):
+        event, scheduled_event = self.started_early(env)
+        run(event.start(reason="test"))
+        assert self.end_time_edits(scheduled_event) == [event.started_at + event.scheduled_duration]
+
+    def test_started_on_time_leaves_it(self, env):
+        event, scheduled_event = self.started_early(env, minutes_early=0)
+        run(event.start(reason="test"))
+        assert self.end_time_edits(scheduled_event) == []
+
+    def test_missing_end_time_is_set(self, env):
+        event, scheduled_event = self.started_early(env, end_time=None)
+        run(event.start(reason="test"))
+        assert self.end_time_edits(scheduled_event) == [event.started_at + event.scheduled_duration]
+
+    def test_failing_to_move_it_still_starts(self, env, monkeypatch):
+        event, scheduled_event = self.started_early(env)
+
+        async def failing_edit(**kwargs):
+            raise RuntimeError("Discord is down")
+
+        monkeypatch.setattr(scheduled_event, "edit", failing_edit)
+        run(event.start(reason="test"))
+        assert event.started
+
+    def test_nothing_is_left_to_undo_afterwards(self, env, monkeypatch):
+        event, scheduled_event = self.started_early(env)
+
+        async def edit(**kwargs):
+            scheduled_event.kwargs.update(kwargs)
+            return scheduled_event
+
+        monkeypatch.setattr(scheduled_event, "edit", edit)
+        scheduled_event.kwargs.update(name=event.name, entity_type=event.entity_type, channel=event.voice_channel)
+        run(event.start(reason="test"))
+        assert run(event.restore_guild_event(scheduled_event.id)) == []
+
+
+class TestStartRacingCancellation:
+    def test_nobody_subscribed_doesnt_start(self, env):
+        event, _ = make_created_event(env)
+        event.start_times[0] = env.sched.now()
+        for participant in event.participants:
+            participant.subscribed = False
+        run(event.start_if_participants_in_vc())
+        assert not event.started
+
+    def test_only_bots_subscribed_doesnt_start(self, env):
+        event, _ = make_created_event(env)
+        event.start_times[0] = env.sched.now()
+        event.participants[0].subscribed = False
+        bot = env.make_participant("bot")
+        bot.member.bot = True
+        event.participants.append(bot)
+        run(event.start_if_participants_in_vc())
+        assert not event.started
+
+    def test_cancelled_event_isnt_started(self, env):
+        event, (scheduled_event,) = make_created_event(env)
+        event.cancelled = True
+        assert run(event.start(reason="test")) is False
+        assert not event.started and scheduled_event.status == EventStatus.scheduled
+
+    def test_cancelled_while_its_guild_event_was_starting(self, env, monkeypatch):
+        event, (scheduled_event,) = make_created_event(env)
+
+        async def start_then_cancelled(reason=None):
+            scheduled_event.status = EventStatus.active
+            # The cancellation runs while the start waits on Discord
+            event.cancelled = True
+            event.event_buttons = None
+
+        monkeypatch.setattr(scheduled_event, "start", start_then_cancelled)
+        assert run(event.start(reason="test")) is False
+        assert not event.started
+
+    def test_start_without_event_buttons_still_starts(self, env):
+        event, _ = make_created_event(env)
+        event.event_buttons = None
+        assert run(event.start(reason="test"))
+        assert event.started

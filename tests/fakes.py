@@ -6,7 +6,7 @@ import itertools
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from discord import ChannelType, EntityType, EventStatus, NotFound
+from discord import ChannelType, EntityType, EventStatus, NotFound, Thread
 
 from libs.participant import to_local
 
@@ -173,6 +173,10 @@ class FakeSentMessage:
         self.edits = []
         self.deleted = False
         self.pinned = False
+        self.jump_url = f"https://discord.com/channels/0/{getattr(channel, 'id', 0)}/{self.id}"
+        # Like Discord, which flags messages sent with a Components V2 layout
+        view = kwargs.get("view")
+        self.flags = SimpleNamespace(components_v2=view is not None and view.has_components_v2())
 
     async def delete(self, delay=None):
         self.deleted = True
@@ -192,7 +196,13 @@ class UnknownMessage(NotFound, LookupError):
     """Raised like discord.py's NotFound for a message that doesn't exist."""
 
 
-class FakeThread:
+class FakeThread(Thread):
+    """Stands in for discord.Thread, which commands used in it are mapped to its channel by."""
+
+    # Shadows discord.Thread's properties, which read Discord's state
+    parent = None
+    type = None
+
     def __init__(self, channel, name):
         self.id = next_id()
         self.parent = channel
@@ -202,6 +212,8 @@ class FakeThread:
         self.edits = []
         # Raised by edit instead of editing, e.g. missing permissions
         self.edit_error = None
+        self.sent = []
+        self.messages = {}
 
     async def edit(self, reason=None, **kwargs):
         if self.edit_error is not None:
@@ -210,6 +222,19 @@ class FakeThread:
         for key, value in kwargs.items():
             setattr(self, key, value)
         return self
+
+    async def send(self, **kwargs):
+        # Like Discord, sending in an archived thread reopens it
+        self.archived = False
+        self.sent.append(kwargs)
+        message = FakeSentMessage(self, **kwargs)
+        self.messages[message.id] = message
+        return message
+
+    async def fetch_message(self, message_id):
+        if message_id not in self.messages or self.messages[message_id].deleted:
+            raise UnknownMessage(SimpleNamespace(status=404, reason="Not Found"), f"Unknown message {message_id}")
+        return self.messages[message_id]
 
 
 class FakeTextChannel:
@@ -247,6 +272,19 @@ class FakeTextChannel:
 
     def permissions_for(self, member):
         return SimpleNamespace(view_channel=member in self.members, create_public_threads=self.bot_can_create_threads)
+
+    @property
+    def event_sent(self):
+        """What was sent in the channel and then in its threads, where event messages go."""
+        return self.sent + [kwargs for thread in self.threads for kwargs in thread.sent]
+
+    @property
+    def event_messages(self):
+        """The messages of the channel and its threads, by id."""
+        messages = dict(self.messages)
+        for thread in self.threads:
+            messages.update(thread.messages)
+        return messages
 
     async def fetch_message(self, message_id):
         if message_id not in self.messages or self.messages[message_id].deleted:
@@ -337,3 +375,9 @@ def read_json(path):
 def write_json(path, data):
     with open(path, "w", encoding="utf-8") as file:
         json.dump(data, file)
+
+
+def layout_text(view):
+    """All the text of a Components V2 message's layout, in order."""
+    from discord.ui import TextDisplay
+    return "\n".join(item.content for item in view.walk_children() if isinstance(item, TextDisplay))

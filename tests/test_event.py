@@ -366,7 +366,7 @@ class TestCancelOccurrences:
         assert event.scheduled_events == [first, third]
         assert event.start_times == [first.start_time, third.start_time]
         assert event in env.sched.client.events
-        assert env.text_channel.sent[-1]["embed"].title == "Occurrence Cancelled"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrence Cancelled"
 
     def test_cancels_first_occurrence_and_keeps_lists_aligned(self, env):
         event, (first, second, third) = self.make_multi_event(env)
@@ -375,14 +375,14 @@ class TestCancelOccurrences:
         assert event.scheduled_events == [third]
         assert event.start_times == [third.start_time]
         assert event in env.sched.client.events
-        assert env.text_channel.sent[-1]["embed"].title == "Occurrences Cancelled"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Occurrences Cancelled"
 
     def test_selecting_everything_cancels_the_event(self, env):
         event, scheduled_events = self.make_multi_event(env)
         run(event.cancel_occurrences(list(scheduled_events), reason="nope"))
         assert all(se.deleted for se in scheduled_events)
         assert event not in env.sched.client.events
-        assert env.text_channel.sent[-1]["embed"].title == "Event Cancelled"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Event Cancelled"
 
     def test_started_occurrence_is_not_cancelled(self, env):
         event, (first, second, third) = self.make_multi_event(env, started=True)
@@ -394,7 +394,7 @@ class TestCancelOccurrences:
         event, scheduled_events = self.make_multi_event(env)
         run(event.cancel_occurrences([FakeScheduledEvent(at(5, 20))]))
         assert event.scheduled_events == scheduled_events
-        assert env.text_channel.sent == []
+        assert env.text_channel.event_sent == []
 
 
 class TestCancelModal:
@@ -721,8 +721,8 @@ class TestPersistence:
         scheduled_event.deleted = True
         with pytest.raises(Exception, match="discarding event"):
             self.load(env, monkeypatch, data)
-        assert "was dropped" in env.text_channel.sent[-1]["content"]
-        assert event.name in env.text_channel.sent[-1]["content"]
+        assert "was dropped" in env.text_channel.event_sent[-1]["content"]
+        assert event.name in env.text_channel.event_sent[-1]["content"]
 
     def test_attaches_to_matching_guild_events_when_saved_ones_are_gone(self, env, monkeypatch):
         a = env.make_participant("a")
@@ -735,7 +735,7 @@ class TestPersistence:
         loaded = self.load(env, monkeypatch, data)
         assert loaded.scheduled_events == [replacement]
         assert loaded.start_times == [at(2, 20)]
-        assert env.text_channel.sent == []
+        assert env.text_channel.event_sent == []
 
     def test_doesnt_attach_to_matching_guild_events_that_are_over(self, env, monkeypatch):
         # The bot ends its guild events rather than deleting them, and the guild's copies may linger

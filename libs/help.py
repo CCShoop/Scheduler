@@ -18,8 +18,8 @@ _topic("overview", "Event Scheduler Help",
        " Start scheduling in a text channel and the bot asks everyone involved for their availability."
        " Once everyone has answered, it creates the event at the earliest time everyone is free, reminds people before it starts,"
        " and starts and ends it as people join and leave the voice channel."
-       "\n\nRun commands in a server text channel. The bot posts its messages in the channel you run them in,"
-       " and starts a discussion thread there for each event, linked from its messages and archived once the event is over."
+       "\n\nRun commands in a server text channel, or in an event's thread. The bot starts a thread in the channel for each event"
+       " and posts the event's messages there, archiving it once the event is over."
        "\nTyped times are in Eastern Time unless you set a timezone.",
        Color.blurple(),
        [("Topics",

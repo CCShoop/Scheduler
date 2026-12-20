@@ -34,7 +34,7 @@ A Discord bot that finds a time that works for everyone and turns it into a Disc
    - Create Events and Manage Events
    - Connect and Speak, for [voice announcements](#voice-announcements)
    - Set Voice Channel Status, to show a running event's name on its [voice channel](#locations)
-   - Create Public Threads, for each event's [discussion thread](#using-the-bot)
+   - Create Public Threads, for each event's [thread](#using-the-bot)
    - Mention @everyone, @here, and All Roles, only if you'll turn on [`/stagenotify`](#other-commands)
 5. Open the generated URL and add the bot to your server.
 
@@ -110,7 +110,9 @@ To stop the bot, press `Ctrl+C` or send it `SIGTERM`. Before it exits, it saves 
 
 Run all commands in a server text channel. The bot posts event messages in the channel where you run the command.
 
-Each event also gets a discussion thread in that channel, named after the event and linked from its messages under **Discussion**. It's started with the event's first message and lasts the whole event, through rescheduling and every date of a multi-event. Renaming the event with `/edit` renames it. Once the event is over, whether it ended or was cancelled, the bot archives the thread; posting in it reopens it. If the thread is deleted, the bot starts a new one the next time it posts a new message for the event. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, events have no thread. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
+Each event gets its own thread in that channel, named after the event, and the bot posts all of the event's messages there: the availability request, the event and its reminder, and cancellations. The channel only shows that the thread was started, so each event's conversation stays in one place, and mentions in the thread still notify people. The thread lasts the whole event, through rescheduling and every date of a multi-event. Renaming the event with `/edit` renames it, and commands used in the thread work as they do in the channel.
+
+Once the event is over, whether it ended or was cancelled, the bot archives the thread; if it can still be scheduled again, the thread is archived when the **Schedule Again** buttons go away. Scheduling again keeps using the same thread, renamed if you changed the event's name. Posting in an archived thread reopens it, and so does the bot when it needs to update a message there. If the thread is deleted, the bot starts a new one and posts the event's messages again. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, the bot posts in the channel itself. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
 
 ### `/schedule`: find a time that works for everyone
 
@@ -270,6 +272,7 @@ Clicking **Interested** on the Discord event's card is another way to join it:
 - If you aren't a participant, you're added as one, as long as you can see the event's text channel and, for an event in a voice or stage channel, that channel too. Since the time is already set, you aren't asked for availability.
 - If you're a participant who unsubscribed, you're resubscribed.
 - Clicking **Interested** again to take it back unsubscribes you, unless you're still interested in another of the event's dates, or you're in its voice channel while it's running. If the bot can't check the other dates with Discord, it leaves you subscribed.
+- Only interest the bot has seen counts: you marked it while the bot was running, or it found it when it started or the event was attached. Taking back interest it never saw changes nothing, and neither does Discord clearing everyone's interest when a Discord event ends or is deleted.
 
 People who clicked **Interested** while the bot was offline, or before an event was [attached](#other-commands), are added when the bot starts or the event is attached. That catch-up only adds people: it doesn't resubscribe anyone who unsubscribed with the button, or unsubscribe anyone who took back their interest while the bot was offline. Bots are never added.
 

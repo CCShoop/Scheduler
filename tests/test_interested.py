@@ -2,6 +2,9 @@
 
 from types import SimpleNamespace
 
+import pytest
+from discord import EventStatus
+
 from fakes import FakeScheduledEvent, at, make_member, noop, run
 from test_lifecycle import FakeInteraction
 
@@ -25,6 +28,11 @@ def new_member(env, name, in_text=True):
     if in_text:
         env.text_channel.members.append(member)
     return member
+
+
+def mark_interested(env, scheduled_event, member):
+    """Marks the member interested in the guild event, as Discord reports it."""
+    run(env.sched.on_scheduled_event_user_add(scheduled_event, member))
 
 
 def ids(event):
@@ -96,6 +104,7 @@ class TestNotInterested:
         event, scheduled_event, _ = setup(env)
         other = env.make_participant("other")
         event.participants.append(other)
+        mark_interested(env, scheduled_event, other.member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
         assert not other.subscribed
         assert not event.cancelled
@@ -108,6 +117,7 @@ class TestNotInterested:
             cancelled.append(self)
 
         monkeypatch.setattr(env.sched.Event, "cancel", fake_cancel)
+        mark_interested(env, scheduled_event, event.participants[0].member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, event.participants[0].member))
         assert cancelled == [event]
 
@@ -116,12 +126,14 @@ class TestNotInterested:
         owner = event.participants[0]
         event.started = True
         env.voice_channel.members.append(owner.member)
+        mark_interested(env, scheduled_event, owner.member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, owner.member))
         assert owner.subscribed
 
     def test_non_participant_is_ignored(self, env):
         event, scheduled_event, _ = setup(env)
         stranger = new_member(env, "stranger")
+        mark_interested(env, scheduled_event, stranger)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, stranger))
         assert stranger.id not in ids(event)
 
@@ -204,6 +216,7 @@ class TestNotInterestedOtherDates:
         second_date = FakeScheduledEvent(at(2, 20))
         second_date.interested = [other.member]
         event.scheduled_events.append(second_date)
+        mark_interested(env, scheduled_event, other.member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
         assert other.subscribed
 
@@ -216,6 +229,7 @@ class TestNotInterestedOtherDates:
         second_date = FakeScheduledEvent(at(2, 20))
         second_date.interested = [owner.member]
         event.scheduled_events.append(second_date)
+        mark_interested(env, scheduled_event, other.member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
         assert not other.subscribed
 
@@ -231,5 +245,85 @@ class TestNotInterestedOtherDates:
 
         broken.users = users
         event.scheduled_events.append(broken)
+        mark_interested(env, scheduled_event, other.member)
         run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
         assert other.subscribed
+
+
+class TestOnlySeenInterestUnsubscribes:
+    def test_unmarking_interest_never_seen_marked_is_ignored(self, env):
+        # An event that starts right away leaves no time to mark it, so the bot never saw it
+        event, scheduled_event, _ = setup(env)
+        owner = event.participants[0]
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, owner.member))
+        assert owner.subscribed and not event.cancelled
+
+    def test_marking_it_is_remembered_even_for_participants(self, env):
+        event, scheduled_event, _ = setup(env)
+        owner = event.participants[0]
+        mark_interested(env, scheduled_event, owner.member)
+        assert owner.member.id in event.interested_user_ids
+
+    def test_unmarking_it_forgets_them(self, env):
+        event, scheduled_event, _ = setup(env)
+        other = env.make_participant("other")
+        event.participants.append(other)
+        mark_interested(env, scheduled_event, other.member)
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        assert other.member.id not in event.interested_user_ids
+
+    def test_catch_up_remembers_everyone_interested(self, env):
+        event, scheduled_event, visible = setup(env)
+        owner = event.participants[0]
+        outsider = new_member(env, "outsider", in_text=False)
+        scheduled_event.interested = [owner.member, outsider]
+        run(event.add_interested_users())
+        assert event.interested_user_ids == {owner.member.id, outsider.id}
+
+    @pytest.mark.parametrize("status", [EventStatus.ended, EventStatus.cancelled])
+    def test_removals_from_a_guild_event_thats_over_are_ignored(self, env, status):
+        event, scheduled_event, _ = setup(env)
+        other = env.make_participant("other")
+        event.participants.append(other)
+        mark_interested(env, scheduled_event, other.member)
+        scheduled_event.status = status
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        assert other.subscribed
+
+    def test_removals_from_a_guild_event_the_bot_deleted_are_ignored(self, env):
+        event, scheduled_event, _ = setup(env)
+        other = env.make_participant("other")
+        event.participants.append(other)
+        mark_interested(env, scheduled_event, other.member)
+        event.bot_deleted_guild_event_ids.add(scheduled_event.id)
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        assert other.subscribed
+
+
+class TestInterestPersistence:
+    def load(self, env, monkeypatch, data):
+        monkeypatch.setattr(env.sched.client, "get_guild", lambda guild_id: env.guild)
+        return run(env.sched.Event.from_dict(data))
+
+    def saved(self, env):
+        event, scheduled_event, _ = setup(env)
+        env.guild.created.append(scheduled_event)
+        event.start_times = [scheduled_event.start_time]
+        event.interested_user_ids = {7, 3}
+        data = event.to_dict()
+        env.sched.client.events.remove(event)
+        return data
+
+    def test_round_trip(self, env, monkeypatch):
+        data = self.saved(env)
+        assert data["interested_user_ids"] == [3, 7]
+        assert self.load(env, monkeypatch, data).interested_user_ids == {3, 7}
+
+    @pytest.mark.parametrize("value", ["missing", None, "7", [7, "x", None]])
+    def test_missing_or_invalid(self, env, monkeypatch, value):
+        data = self.saved(env)
+        if value == "missing":
+            del data["interested_user_ids"]
+        else:
+            data["interested_user_ids"] = value
+        assert self.load(env, monkeypatch, data).interested_user_ids == ({7} if isinstance(value, list) else set())

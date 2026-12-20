@@ -156,3 +156,10 @@ def eastern(monkeypatch):
     yield
     monkeypatch.undo()
     time.tzset()
+
+
+@pytest.fixture(autouse=True)
+def no_local_piper_voices(monkeypatch):
+    """Ignores the piper voices a local .env points to, which CI doesn't have, so tests see the same voices everywhere."""
+    for variable in ("PIPER_MODEL_EN", "PIPER_MODEL_JP"):
+        monkeypatch.delenv(variable, raising=False)
