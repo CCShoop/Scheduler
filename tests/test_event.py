@@ -807,3 +807,55 @@ class TestOtherEventLookups:
         event = env.make_event([b])
         assert not event.copy_note(b, source)
         assert not source.is_participant(b.member)
+
+
+class TestGetParticipant:
+    def test_finds_a_participant_by_id_name_or_nickname(self, env):
+        a = env.make_participant("a")
+        a.member.nick = "Ace"
+        event = env.make_event([a])
+        assert event.get_participant(a.member.id) is a
+        assert event.get_participant("a") is a
+        assert event.get_participant("Ace") is a
+
+    @pytest.mark.parametrize("by", ["name", "id"])
+    def test_adds_a_server_member_who_isnt_one_yet(self, env, by):
+        event = env.make_event([env.make_participant("a")])
+        b = env.make_participant("b").member
+        participant = event.get_participant(b.name if by == "name" else b.id)
+        assert participant.member is b
+        assert event.participants[-1] is participant
+
+    def test_none_for_someone_not_in_the_server(self, env):
+        event = env.make_event([env.make_participant("a")])
+        assert event.get_participant("nobody") is None
+        assert len(event.participants) == 1
+
+
+class TestSharedParticipants:
+    def test_lists_the_participants_both_events_have(self, env):
+        a, b, c = (env.make_participant(name) for name in "abc")
+        first, second = env.make_event([a, b]), env.make_event([b, c])
+        assert first.shared_participants(second) == [b]
+        assert first.shares_participants(second)
+
+    def test_none_with_itself(self, env):
+        event = env.make_event([env.make_participant("a")])
+        assert event.shared_participants(event) == []
+
+
+class TestParticipantGroups:
+    def test_answered_and_available(self, env):
+        answered = env.make_participant("a", availability=[TimeBlock(at(1, 18), at(1, 22))])
+        unavailable = env.make_participant("b")
+        unavailable.unavailable = True
+        event = env.make_event([answered, unavailable])
+        assert event.answered_participants == [answered]
+        assert event.available_participants == [answered]
+        assert event.unavailable_participants == [unavailable]
+
+    def test_has_any_events(self, env):
+        event = env.make_event([env.make_participant("a")])
+        assert not event.has_any_events
+        event.scheduled_events.append(FakeScheduledEvent(name=event.name, start_time=at(1, 20)))
+        assert event.has_any_events

@@ -144,6 +144,9 @@ class FakeGuild:
     def get_member(self, member_id):
         return self.members.get(member_id)
 
+    def get_member_named(self, name):
+        return next((member for member in self.members.values() if member.name == name), None)
+
     def get_thread(self, thread_id):
         # Like discord.py, whose cache drops archived threads
         thread = self.threads.get(thread_id)

@@ -5966,10 +5966,6 @@ def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> l
     return texts
 
 
-# How many of an embed's fields go beside its thumbnail, with its heading, the most a section's 3 text displays fit
-THUMBNAIL_FIELDS: int = 2
-
-
 def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
                     spaced: bool = True, large_first_divider: bool = False) -> None:
     """
@@ -6021,12 +6017,9 @@ def _lay_out(view: LayoutView, content: str, embeds: list[Embed], button_rows: l
             large = large_first_divider and i == 1
             container.add_item(Separator(spacing=SeparatorSpacing.large if large else SeparatorSpacing.small))
         if heading and embed.thumbnail.url:
-            # A section holds up to 3 text displays beside its thumbnail, so the first fields go beside it too,
-            # instead of leaving the space beside a short heading empty
-            beside, fitted_fields = fitted_fields[:THUMBNAIL_FIELDS], fitted_fields[THUMBNAIL_FIELDS:]
-            texts_beside = beside if spaced else ["\n".join(beside)] if beside else []
-            container.add_item(Section(TextDisplay(heading), *[TextDisplay(text) for text in texts_beside],
-                                       accessory=Thumbnail(embed.thumbnail.url)))
+            # Only the heading goes beside the thumbnail: Discord packs text beside it tighter than the fields below,
+            # so fields there would be spaced unevenly
+            container.add_item(Section(TextDisplay(heading), accessory=Thumbnail(embed.thumbnail.url)))
         elif heading:
             container.add_item(TextDisplay(heading))
         if spaced:

@@ -395,45 +395,26 @@ class TestSpacedFields:
 
 
 class TestBesideTheThumbnail:
-    def embed(self, fields=4):
-        embed = Embed(title="Game Night")
+    def embed(self, description=None):
+        embed = Embed(title="Game Night", description=description)
         embed.set_thumbnail(url="https://x/a.png")
-        for i in range(fields):
+        for i in range(3):
             embed.add_field(name=f"Field {i}", value=f"value {i}")
         return embed
 
-    def lay_out(self, embeds, **kwargs):
+    def section_and_rest(self, embed):
         async def go():
-            return scheduler.laid_out("", embeds, **kwargs)
-        return run(go())
-
-    def section_and_rest(self, view):
-        (container,) = [item for item in view.children if isinstance(item, Container)]
+            return scheduler.laid_out("", [embed])
+        (container,) = [item for item in run(go()).children if isinstance(item, Container)]
         (section,) = [item for item in container.children if isinstance(item, Section)]
         rest = [item.content for item in container.children if isinstance(item, TextDisplay)]
         return [item.content for item in section.children], rest
 
-    def test_first_two_fields_go_beside_it(self):
-        beside, rest = self.section_and_rest(self.lay_out([self.embed()]))
-        assert beside == ["## Game Night", "**Field 0**\nvalue 0", "**Field 1**\nvalue 1"]
-        assert rest == ["**Field 2**\nvalue 2", "**Field 3**\nvalue 3"]
-
-    def test_one_field_goes_beside_it(self):
-        beside, rest = self.section_and_rest(self.lay_out([self.embed(fields=1)]))
-        assert beside == ["## Game Night", "**Field 0**\nvalue 0"] and rest == []
-
-    def test_no_fields_leaves_just_the_heading(self):
-        beside, rest = self.section_and_rest(self.lay_out([self.embed(fields=0)]))
-        assert beside == ["## Game Night"] and rest == []
-
-    def test_unspaced_fields_beside_it_run_together(self):
-        beside, rest = self.section_and_rest(self.lay_out([self.embed()], spaced=False))
-        assert beside == ["## Game Night", "**Field 0**\nvalue 0\n**Field 1**\nvalue 1"]
-        assert rest == ["**Field 2**\nvalue 2\n**Field 3**\nvalue 3"]
-
-    def test_text_stays_in_order(self):
-        assert layout_text(self.lay_out([self.embed()])) == "\n".join(
-            ["## Game Night"] + [f"**Field {i}**\nvalue {i}" for i in range(4)])
+    @pytest.mark.parametrize("description", [None, "Bring snacks."])
+    def test_only_the_heading_goes_beside_it_so_the_fields_are_spaced_evenly(self, description):
+        beside, rest = self.section_and_rest(self.embed(description))
+        assert beside == ["## Game Night" + (f"\n{description}" if description else "")]
+        assert rest == [f"**Field {i}**\nvalue {i}" for i in range(3)]
 
 
 class TestNoCommonAvailabilityOnce:
