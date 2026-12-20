@@ -124,7 +124,7 @@ This is the main command. The bot posts an availability message in the channel a
 | `location`        | Yes | Where the event takes place. The voice and stage channels appear as suggestions, so press Enter to pick the first one. Or type any other location, such as an address, up to 100 characters. See [Locations](#locations). |
 | `description`     | No  | A description for the Discord event, up to 1000 characters. Discord shows it on the event's card. Left out if blank. |
 | `image_url`       | No  | An image for the Discord event and the bot's messages. |
-| `include_exclude` | No  | Sends you dropdowns of the text channel's members and their roles to add (`INCLUDE`) or leave out (`EXCLUDE`). Choose from either one. |
+| `include_exclude` | No  | **Just Me** makes the event with only you; anyone in the channel can join by clicking **Interested** on the Discord event. **Include User(s)** or **Exclude User(s)** sends you dropdowns of the text channel's members and their roles to add or leave out. Choose from either one. |
 | `duration`        | No  | The length in minutes, up to 1440 (24 hours). The default, `0`, sets the length to however long everyone is available. |
 | `multi_event`     | No  | Creates one event on each day everyone is available, instead of a single event. |
 | `timeout`         | No  | The number of days to wait for responses before giving up, from 1 to 30. The default is 7. |
@@ -135,7 +135,7 @@ This is the main command. The bot posts an availability message in the channel a
 
 ```
 /schedule event_name:Game Night location:General
-/schedule event_name:Movie location:Theater include_exclude:EXCLUDE
+/schedule event_name:Movie location:Theater include_exclude:Exclude User(s)
 /schedule event_name:Board Games location:123 Main St
 ```
 
@@ -273,6 +273,7 @@ Clicking **Interested** on the Discord event's card is another way to join it:
 - If you're a participant who unsubscribed, you're resubscribed.
 - Clicking **Interested** again to take it back unsubscribes you, unless you're still interested in another of the event's dates, or you're in its voice channel while it's running. If the bot can't check the other dates with Discord, it leaves you subscribed.
 - Only interest the bot has seen counts: you marked it while the bot was running, or it found it when it started or the event was attached. Taking back interest it never saw changes nothing, and neither does Discord clearing everyone's interest when a Discord event ends or is deleted.
+- While an event has only one person, such as one made with **Just Me**, its message says that anyone in the channel can join by clicking **Interested**.
 
 People who clicked **Interested** while the bot was offline, or before an event was [attached](#other-commands), are added when the bot starts or the event is attached. That catch-up only adds people: it doesn't resubscribe anyone who unsubscribed with the button, or unsubscribe anyone who took back their interest while the bot was offline. Bots are never added.
 

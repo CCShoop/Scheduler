@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from fakes import FakeGuild, FakeTextChannel, at, next_id, run
+from test_lifecycle import FakeInteraction
 
 
 def make_member(name, roles=(), bot=False):
@@ -524,3 +525,63 @@ class TestPromptForParticipants:
     def test_alone_in_channel_skips_the_prompt(self, sched):
         host = self.make_member("host")
         assert self.prompt(sched, [host], host) == ((None, None), None)
+
+
+class TestJustMeEvents:
+    @pytest.mark.parametrize("command", ["create_command", "schedule_command"])
+    def test_offered_as_the_first_choice(self, sched, command):
+        (option,) = [parameter for parameter in getattr(sched, command).parameters if parameter.name == "include_exclude"]
+        assert [(choice.name, choice.value) for choice in option.choices] == [("Just Me", sched.JUST_ME),
+                                                                             ("Include User(s)", sched.INCLUDE),
+                                                                             ("Exclude User(s)", sched.EXCLUDE)]
+        assert not option.required
+
+    def run_command(self, env, monkeypatch, command, include_exclude):
+        user = env.make_participant("host").member
+        others = [env.make_participant(name).member for name in ("alice", "bob")]
+        env.text_channel.members[:] = [user] + others
+        calls, prompts = [], []
+
+        async def fake(**kwargs):
+            calls.append(kwargs)
+
+        async def prompt(interaction, mode):
+            prompts.append(mode)
+            return str(others[0].id), None
+
+        monkeypatch.setattr(env.sched, command, fake)
+        monkeypatch.setattr(env.sched, "prompt_for_participants", prompt)
+        interaction = FakeInteraction(user)
+        interaction.guild, interaction.channel = env.guild, env.text_channel
+        callback = getattr(env.sched, f"{command}_command").callback
+        if command == "create":
+            run(callback(interaction, event_name="Solo", location="The park", start_time="tomorrow 8pm",
+                         include_exclude=include_exclude))
+        else:
+            run(callback(interaction, event_name="Solo", location="The park", include_exclude=include_exclude))
+        return user, others, calls[0], prompts
+
+    def test_create_with_just_me_has_only_the_user_and_no_dropdown(self, env, monkeypatch):
+        user, _, call, prompts = self.run_command(env, monkeypatch, "create", env.sched.JUST_ME)
+        assert [participant.member for participant in call["usernames"]] == [user]
+        assert prompts == []
+
+    def test_schedule_with_just_me_has_only_the_user_and_no_dropdown(self, env, monkeypatch):
+        user, _, call, prompts = self.run_command(env, monkeypatch, "schedule", env.sched.JUST_ME)
+        assert (call["include_exclude"], call["usernames"], call["roles"]) == (env.sched.INCLUDE, "", None)
+        assert prompts == []
+        participants = env.sched.get_participants_from_channel("Solo", env.guild, env.text_channel, user,
+                                                               call["include_exclude"], call["usernames"])
+        assert [participant.member for participant in participants] == [user]
+
+    @pytest.mark.parametrize("mode", ["INCLUDE", "EXCLUDE"])
+    def test_include_and_exclude_still_use_the_dropdown(self, env, monkeypatch, mode):
+        _, others, call, prompts = self.run_command(env, monkeypatch, "schedule", mode)
+        assert prompts == [mode]
+        assert (call["include_exclude"], call["usernames"]) == (mode, str(others[0].id))
+
+    @pytest.mark.parametrize("mode, expected", [("INCLUDE", ["host", "alice"]), ("EXCLUDE", ["host", "bob"])])
+    def test_create_with_include_and_exclude_still_uses_the_dropdown(self, env, monkeypatch, mode, expected):
+        _, _, call, prompts = self.run_command(env, monkeypatch, "create", mode)
+        assert prompts == [mode]
+        assert sorted(participant.member.name for participant in call["usernames"]) == sorted(expected)

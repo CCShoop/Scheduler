@@ -65,6 +65,12 @@ announcer = Announcer()
 INCLUDE = 'INCLUDE'
 EXCLUDE = 'EXCLUDE'
 INCLUDE_EXCLUDE: Literal = Literal[INCLUDE, EXCLUDE]
+# The commands' third choice, an event of just the user's, which others join by clicking Interested on it
+JUST_ME = 'JUST_ME'
+# The commands' choices for who takes part, by name
+PARTICIPANT_CHOICES = [app_commands.Choice(name="Just Me", value=JUST_ME),
+                       app_commands.Choice(name="Include User(s)", value=INCLUDE),
+                       app_commands.Choice(name="Exclude User(s)", value=EXCLUDE)]
 
 # Time in seconds to wait before making multi-event events
 AVAILABILITY_COOLDOWN_SECONDS = 30
@@ -116,10 +122,6 @@ ARCHIVED_THREAD_ERROR_CODE: int = 50083
 # and discord.py would otherwise wait out the limit
 THREAD_RENAME_TIMEOUT_SECONDS: int = 10
 
-
-def get_thread_name(event_name: str) -> str:
-    """Gets the name of an event's thread, marked as the event's so that it doesn't look like any other thread."""
-    return f"Event: {event_name}"[:100]
 RESEND_INTERVAL: timedelta = timedelta(hours=RESEND_INTERVAL_HOURS)
 
 # Time after an occurrence's end time to cancel it if it was never started
@@ -156,6 +158,11 @@ IMAGE_CLEANUP_MIN_AGE: timedelta = timedelta(minutes=10)
 
 def now() -> datetime:
     return datetime.now().astimezone().replace(second=0, microsecond=0)
+
+
+def get_thread_name(event_name: str) -> str:
+    """Gets the name of an event's thread, marked as the event's so that it doesn't look like any other thread."""
+    return f"Event: {event_name}"[:100]
 
 
 # When images were last cleaned up, None until the first cleanup
@@ -832,10 +839,8 @@ class SchedulerClient(Client):
             if events_data:
                 # Load started events first so the start buttons of events waiting on their location
                 # are built disabled, instead of enabled then disabled by the first update
-                for idx, event_data in enumerate(sorted(events_data.get('events', []), key=lambda data: not data.get('started', False))):
-                    if idx != 0:
-                        # Prevent rate limiting when loading data
-                        await asyncio.sleep(3)
+                # One at a time, and discord.py waits out any rate limit, so there's no need to space them out
+                for event_data in sorted(events_data.get('events', []), key=lambda data: not data.get('started', False)):
                     try:
                         event = await Event.from_dict(event_data)
                         if not event:
@@ -852,10 +857,7 @@ class SchedulerClient(Client):
                     except Exception as e:
                         logger.error(f"[{event}] Error updating messages: {e}")
                 # Data saved before schedule again buttons were persisted has no entry
-                for idx, after_buttons_data in enumerate(events_data.get('schedule_again_events', [])):
-                    if idx != 0:
-                        # Prevent rate limiting when loading data
-                        await asyncio.sleep(1)
+                for after_buttons_data in events_data.get('schedule_again_events', []):
                     try:
                         after_buttons = await AfterButtons.from_dict(after_buttons_data)
                         logger.info(f'[{after_buttons.event}] schedule again buttons loaded and re-enabled')
@@ -2930,7 +2932,15 @@ class Event:
             embeds = [self.get_general_embed(end_time=end_time, card=card)]
         finally:
             self.duration = planned_duration
+        # Interested on the card joins the event, which isn't obvious when it's just one person's
+        if card and end_time is None and self.is_solo:
+            embeds[0].add_field(name="Join", value="Anyone in this channel can join by clicking **Interested** on the event.", inline=False)
         return embeds
+
+    @property
+    def is_solo(self) -> bool:
+        """Indicates whether only one person takes part in the event, bots aside."""
+        return len([participant for participant in self.participants if not participant.is_bot]) == 1
 
     async def update_messages(self) -> None:
         """
@@ -3422,8 +3432,8 @@ class Event:
         await self.delete_voice_channel_prompt()
         logger.info(f"[{self}] Moved to voice channel {voice_channel.name} by {mover}")
         await (await self.get_message_channel()).send(embed=Embed(title="Voice Channel Changed",
-                                                 description=f"{mover} moved **{self}** to {voice_channel.mention}.",
-                                                 color=Color.blue()))
+                                                      description=f"{mover} moved **{self}** to {voice_channel.mention}.",
+                                                      color=Color.blue()))
         await self.update_messages()
 
     async def resolve_participants(self) -> bool:
@@ -4332,7 +4342,7 @@ class Event:
         if event_voice_channel_deleted and data.get("voice_channel_prompt_message_id"):
             try:
                 event_voice_channel_prompt_message = await fetch_event_message(event_guild, event_text_channel, data.get("thread_id"),
-                                                                                data["voice_channel_prompt_message_id"])
+                                                                               data["voice_channel_prompt_message_id"])
             except Exception as e:
                 logger.warning(f"[{event_name}] voice channel prompt message not found, sending a new one: {e}")
 
@@ -6846,22 +6856,26 @@ async def on_message(message: Message):
 @app_commands.describe(start_time='Start time (in Eastern Time or ISO format) for the event.')
 @app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url='URL to an image for the event.')
-@app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
+@app_commands.describe(include_exclude='Just you, for others to join with Interested, or choose users or roles to include/exclude.')
 @app_commands.describe(duration=f'Event duration in minutes ({DEFAULT_EVENT_DURATION} minutes default).')
+@app_commands.choices(include_exclude=PARTICIPANT_CHOICES)
 async def create_command(interaction: Interaction,
                          event_name: EventName,
                          location: Location,
                          start_time: str,
                          description: Optional[Description] = None,
                          image_url: Optional[str] = None,
-                         include_exclude: Optional[INCLUDE_EXCLUDE] = None,
+                         include_exclude: Optional[str] = None,
                          duration: Optional[CreateDuration] = DEFAULT_EVENT_DURATION):
     await interaction.response.defer(ephemeral=True)
     logger.info(f"[{event_name}] Received event creation request from {interaction.user.name}")
     try:
         voice_channel, location = resolve_location(interaction.guild, location)
         users, roles = None, None
-        if include_exclude:
+        if include_exclude == JUST_ME:
+            # Including no one leaves just the user
+            include_exclude, users = INCLUDE, ""
+        elif include_exclude:
             selection = await prompt_for_participants(interaction, include_exclude)
             if selection is None:
                 await interaction.followup.send(content=f"No users or roles were chosen in time, so {event_name} wasn't created.",
@@ -7072,16 +7086,17 @@ async def create(event_name: str,
 @app_commands.describe(location='Voice channel for the event, or type a location such as an address.')
 @app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url="URL to an image for the event.")
-@app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
+@app_commands.describe(include_exclude='Just you, for others to join with Interested, or choose users or roles to include/exclude.')
 @app_commands.describe(duration='Event duration in minutes (0 minutes default, duration calculated based on participant availability).')
 @app_commands.describe(multi_event='Create an event on each date that everyone is available.')
 @app_commands.describe(timeout=f'Number of days that the event should wait for responses ({DEFAULT_EVENT_TIMEOUT_DAYS} days default).')
+@app_commands.choices(include_exclude=PARTICIPANT_CHOICES)
 async def schedule_command(interaction: Interaction,
                            event_name: EventName,
                            location: Location,
                            description: Optional[Description] = None,
                            image_url: Optional[str] = None,
-                           include_exclude: Optional[INCLUDE_EXCLUDE] = None,
+                           include_exclude: Optional[str] = None,
                            duration: Optional[Duration] = 0,
                            multi_event: Optional[bool] = False,
                            timeout: Optional[TimeoutDays] = DEFAULT_EVENT_TIMEOUT_DAYS):
@@ -7090,7 +7105,10 @@ async def schedule_command(interaction: Interaction,
     try:
         voice_channel, location = resolve_location(interaction.guild, location)
         users, roles = None, None
-        if include_exclude:
+        if include_exclude == JUST_ME:
+            # Including no one leaves just the user
+            include_exclude, users = INCLUDE, ""
+        elif include_exclude:
             selection = await prompt_for_participants(interaction, include_exclude)
             if selection is None:
                 await interaction.followup.send(content=f"No users or roles were chosen in time, so scheduling wasn't started for {event_name}.",

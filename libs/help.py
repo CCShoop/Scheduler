@@ -44,7 +44,8 @@ _topic("scheduling", "Scheduling",
          "\n**location:** A voice or stage channel, or a typed location such as an address. See the Locations topic."
          "\n**description:** A description for the Discord event, shown on its card. Left out if blank."
          "\n**image_url:** An image for the Discord event and the bot's messages."
-         "\n**include_exclude:** Choose users or roles from dropdowns to add (INCLUDE) or leave out (EXCLUDE)."
+         "\n**include_exclude:** Just Me for an event of only you, which others join by clicking Interested on it."
+         " Or choose users or roles from dropdowns to include or exclude."
          "\n**duration:** The length in minutes, up to 1440 (24 hours). The default, 0, sets the length to however long everyone is available."
          "\n**multi_event:** Creates one event on each day everyone is available, instead of a single event."
          "\n**timeout:** How many days to wait for responses before giving up, from 1 to 30. The default is 7."),

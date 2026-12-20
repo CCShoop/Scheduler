@@ -1858,7 +1858,6 @@ class TestScheduleAgain:
                                             {"name": "active", "started": True},
                                             {"name": "legacy"}]})
         monkeypatch.setattr(env.sched.client, "loaded_json", False)
-        monkeypatch.setattr(env.sched.asyncio, "sleep", noop)
         loaded = []
 
         async def fake_from_dict(data):
@@ -1867,6 +1866,30 @@ class TestScheduleAgain:
         monkeypatch.setattr(env.sched.Event, "from_dict", fake_from_dict)
         run(env.sched.client.retrieve_events())
         assert loaded == ["active", "waiting", "legacy"]
+
+    def test_retrieve_events_doesnt_wait_between_them(self, env, monkeypatch):
+        # discord.py waits out rate limits itself, so loading isn't spaced out
+        env.sched.event_persist.write({"events": [{"name": f"event {i}"} for i in range(3)],
+                                       "schedule_again_events": [{"name": f"again {i}"} for i in range(3)]})
+        monkeypatch.setattr(env.sched.client, "loaded_json", False)
+        sleeps, loaded = [], []
+
+        async def sleep(seconds, *args):
+            sleeps.append(seconds)
+
+        async def fake_event_from_dict(data):
+            loaded.append(data["name"])
+
+        async def fake_after_buttons_from_dict(data):
+            loaded.append(data["name"])
+            return SimpleNamespace(event=data["name"])
+
+        monkeypatch.setattr(env.sched.asyncio, "sleep", sleep)
+        monkeypatch.setattr(env.sched.Event, "from_dict", fake_event_from_dict)
+        monkeypatch.setattr(env.sched.AfterButtons, "from_dict", fake_after_buttons_from_dict)
+        run(env.sched.client.retrieve_events())
+        assert loaded == [f"event {i}" for i in range(3)] + [f"again {i}" for i in range(3)]
+        assert sleeps == []
 
 
 

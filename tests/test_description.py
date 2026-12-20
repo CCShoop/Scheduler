@@ -76,6 +76,8 @@ class TestGuildEventLink:
 class TestSlimEmbed:
     def test_leaves_out_what_the_card_shows(self, env):
         event, _ = make_created_event(env, image_url="https://x/a.png")
+        # With someone else, so it doesn't get the hint for joining an event of one person
+        event.participants.append(env.make_participant("b"))
         (embed,) = event.get_event_buttons_message_embeds()
         assert embed.title is None
         assert embed.thumbnail.url is None
@@ -83,6 +85,7 @@ class TestSlimEmbed:
 
     def test_lists_occurrences_of_a_multi_event(self, env):
         event, _ = make_created_event(env, days=(1, 2))
+        event.participants.append(env.make_participant("b"))
         (embed,) = event.get_event_buttons_message_embeds()
         assert field_names(embed) == ["Duration", "Multi Event", "Occurrences"]
 
@@ -277,3 +280,36 @@ class TestAttach:
         (event,) = [event for event in env.sched.client.events if event.name == "Movie"]
         assert event.description == "Popcorn provided."
         assert guild_event.edits == []
+
+
+class TestJoinHint:
+    def hint(self, embed):
+        return [field.value for field in embed.fields if field.name == "Join"]
+
+    def test_shown_while_its_just_one_person(self, env):
+        event, _ = make_created_event(env)
+        (embed,) = event.get_event_buttons_message_embeds()
+        assert self.hint(embed) == ["Anyone in this channel can join by clicking **Interested** on the event."]
+
+    def test_gone_once_someone_joins(self, env):
+        event, _ = make_created_event(env)
+        event.participants.append(env.make_participant("b"))
+        assert self.hint(event.get_event_buttons_message_embeds()[0]) == []
+
+    def test_bots_dont_count(self, env):
+        event, _ = make_created_event(env)
+        bot = env.make_participant("bot")
+        bot.member.bot = True
+        event.participants.append(bot)
+        assert len(self.hint(event.get_event_buttons_message_embeds()[0])) == 1
+
+    def test_not_on_an_ended_event(self, env):
+        event, _ = make_created_event(env, started=True)
+        event.guild_event_completed = True
+        event.ended = True
+        assert self.hint(event.get_event_buttons_message_embeds(end_time=at(1, 22))[0]) == []
+
+    def test_not_without_the_card(self, env, monkeypatch):
+        event, _ = make_created_event(env)
+        monkeypatch.setattr(env.sched.Event, "guild_event_url", property(lambda self: None))
+        assert self.hint(event.get_event_buttons_message_embeds()[0]) == []
