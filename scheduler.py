@@ -3691,7 +3691,7 @@ class Event:
                           description="Your availability has expired or was taken by another event.",
                           url=self.availability_message.jump_url if self.availability_message else None)
             try:
-                await participant.member.send(content=f"Your availability for {self} expired", embed=embed)
+                await participant.member.send(content=f"Your availability expired for {self}", embed=embed)
             except Exception as e:
                 logger.error(f"[{self}] Failed to send expired availability message to {participant.name}: {e}")
 
