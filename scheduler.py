@@ -6008,6 +6008,17 @@ def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> l
     return texts
 
 
+def get_layout_overhead(field_texts: list[list[str]], footer: str, spaced: bool) -> int:
+    """
+    How many characters a layout adds to its texts: the footer's small text marker,
+    and the line breaks between fields that run together.
+    """
+    overhead = len("-# ") if footer else 0
+    if not spaced:
+        overhead += sum(len(fields) - 1 for fields in field_texts if fields)
+    return overhead
+
+
 def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
                     spaced: bool = True, large_first_divider: bool = False) -> None:
     """
@@ -6043,9 +6054,10 @@ def _lay_out(view: LayoutView, content: str, embeds: list[Embed], button_rows: l
     texts = [content]
     for embed, fields in zip(embeds, field_texts):
         texts += [get_embed_heading(embed)] + fields
-    footers = [embed.footer.text for embed in embeds if embed.footer.text]
-    texts.append(" · ".join(footers))
-    texts = fit_layout_texts(texts)
+    footer = " · ".join(embed.footer.text for embed in embeds if embed.footer.text)
+    texts.append(footer)
+    # What the layout adds to the texts counts toward Discord's limit too
+    texts = fit_layout_texts(texts, MAX_LAYOUT_TEXT_LENGTH - get_layout_overhead(field_texts, footer, spaced))
     content, footer = texts[0], texts[-1]
     if content:
         view.add_item(TextDisplay(content))

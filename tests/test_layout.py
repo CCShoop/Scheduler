@@ -82,6 +82,23 @@ class TestLayOutMessage:
         assert sum(len(item.content) for item in view.walk_children() if isinstance(item, TextDisplay)) <= sched.MAX_LAYOUT_TEXT_LENGTH
         assert "<@1>" in text and "..." in text
 
+    def test_footer_marker_counts_toward_the_limit(self, sched):
+        embed = Embed(title="T")
+        for i in range(5):
+            embed.add_field(name=f"Field {i}", value="x" * 1000)
+        embed.set_footer(text="Created by someone")
+        view = self.lay_out(sched, embeds=[embed])
+        assert view.content_length() <= sched.MAX_LAYOUT_TEXT_LENGTH
+        assert layout_text(view).endswith("-# Created by someone")
+
+    def test_line_breaks_between_joined_fields_count_toward_the_limit(self, sched):
+        embed = Embed(title="T")
+        for i in range(10):
+            embed.add_field(name=f"Field {i}", value="x" * 500)
+        view = sched.LayoutView(timeout=None)
+        sched.lay_out_message(view, "", [embed], [], spaced=False)
+        assert view.content_length() <= sched.MAX_LAYOUT_TEXT_LENGTH
+
 
 class TestFitLayoutTexts:
     def test_fitting_texts_are_kept(self, sched):
