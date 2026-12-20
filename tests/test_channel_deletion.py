@@ -30,7 +30,7 @@ class TestTextChannelOrGuildDeleted:
         assert event not in env.sched.client.events
         assert event.cancelled
         assert scheduled_event.deleted
-        assert env.text_channel.sent == []
+        assert env.text_channel.event_sent == []
 
     def test_text_channel_deleted_restores_shared_availability(self, env):
         a = env.make_participant("a", [TimeBlock(at(1, 18), at(1, 23))])
@@ -58,7 +58,7 @@ class TestTextChannelOrGuildDeleted:
         run(env.sched.on_guild_remove(env.guild))
         assert event not in env.sched.client.events
         assert scheduled_event.deleted
-        assert env.text_channel.sent == []
+        assert env.text_channel.event_sent == []
 
     def test_guild_removed_forgets_schedule_again_buttons(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")])
@@ -78,7 +78,7 @@ class TestTextChannelOrGuildDeleted:
 
 class TestVoiceChannelDeleted:
     def prompt_messages(self, env):
-        return [sent for sent in env.text_channel.sent
+        return [sent for sent in env.text_channel.event_sent
                 if sent.get("embed") is not None and sent["embed"].title == "Voice Channel Deleted"]
 
     def test_scheduling_event_prompts_and_pauses(self, env):
@@ -137,7 +137,7 @@ class TestVoiceChannelDeleted:
         assert event.voice_channel is new_voice_channel
         assert event.voice_channel_prompt is None
         assert prompt.message.deleted
-        assert env.text_channel.sent[-1]["embed"].title == "Voice Channel Changed"
+        assert env.text_channel.event_sent[-1]["embed"].title == "Voice Channel Changed"
         run(event.update())
         assert [se.channel for se in event.scheduled_events] == [new_voice_channel, new_voice_channel]
         assert [se.start_time for se in event.scheduled_events] == event.start_times
@@ -311,7 +311,7 @@ class TestDeletedChannelLocation:
 
 class TestVoiceChannelPromptDropdown:
     def prompt_embeds(self, env):
-        return [sent["embed"] for sent in env.text_channel.sent
+        return [sent["embed"] for sent in env.text_channel.event_sent
                 if sent.get("embed") is not None and sent["embed"].title == "Voice Channel Deleted"]
 
     def test_dropdown_when_a_voice_channel_remains(self, env):
@@ -366,7 +366,7 @@ class TestVoiceChannelPromptDropdown:
 
 class TestDeletedVoiceChannelPromptMessage:
     def prompts(self, env):
-        return [sent for sent in env.text_channel.sent
+        return [sent for sent in env.text_channel.event_sent
                 if sent.get("embed") is not None and sent["embed"].title == "Voice Channel Deleted"]
 
     def make_waiting(self, env):
@@ -378,7 +378,7 @@ class TestDeletedVoiceChannelPromptMessage:
     def test_first_prompt_mentions_participants(self, env):
         event = self.make_waiting(env)
         (prompt,) = self.prompts(env)
-        assert prompt["content"] == event.get_names_string(subscribed_only=True, mention=True)
+        assert prompt["content"] == f"Voice channel deleted for {event}\n" + event.get_names_string(subscribed_only=True, mention=True).strip()
 
     def test_deleted_message_is_resent_quietly_at_the_next_check(self, env, monkeypatch):
         event = self.make_waiting(env)
@@ -390,7 +390,8 @@ class TestDeletedVoiceChannelPromptMessage:
         event.voice_channel_prompt_checked_at -= env.sched.VOICE_CHANNEL_PROMPT_CHECK_INTERVAL
         run(event.update())
         prompts = self.prompts(env)
-        assert len(prompts) == 2 and prompts[-1]["content"] is None
+        # Says what it's about, without mentioning anyone again
+        assert len(prompts) == 2 and prompts[-1]["content"] == f"Voice channel deleted for {event}"
         assert event.voice_channel_prompt.message is not old_message
 
     def test_existing_message_is_kept(self, env):
@@ -418,7 +419,7 @@ class TestDeletedVoiceChannelPromptMessage:
         delete_channel(env, env.voice_channel)
         add_voice_channel(env)
         run(event.update())
-        assert self.prompts(env)[-1]["content"] is None
+        assert self.prompts(env)[-1]["content"] == f"Voice channel deleted for {event}"
 
 
 class TestMissedWhileWaitingForAVoiceChannel:
@@ -555,10 +556,10 @@ class TestVoiceChannelDeletedWhileOffline:
         env.sched.client.events.remove(event)
         loaded = self.load(env, monkeypatch, data)
         assert loaded.voice_channel_prompt is None
-        sent_before = len(env.text_channel.sent)
+        sent_before = len(env.text_channel.event_sent)
         run(loaded.update())
         assert loaded.voice_channel_prompt is not None
-        assert len(env.text_channel.sent) == sent_before + 1
+        assert len(env.text_channel.event_sent) == sent_before + 1
 
     def test_text_channel_deleted_while_offline_deletes_guild_events(self, env, monkeypatch):
         event, (scheduled_event,) = make_created_event(env)

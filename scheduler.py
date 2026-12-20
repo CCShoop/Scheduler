@@ -13,8 +13,10 @@ from datetime import datetime, timedelta
 from discord import (app_commands, Interaction, Intents, Client, Embed, Color, Activity,
                      ButtonStyle, EntityType, TextChannel, ActivityType, Status, EventStatus,
                      VoiceChannel, StageChannel, Message, SelectOption, ScheduledEvent, ChannelType,
-                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError, TextStyle)
-from discord.ui import View, Button, Modal, TextInput, TextDisplay, Select, ChannelSelect, UserSelect, RoleSelect, Label, Checkbox
+                     Guild, Member, Role, PrivacyLevel, User, utils, NotFound, DiscordServerError, TextStyle, SeparatorSpacing,
+                     Thread, HTTPException)
+from discord.ui import (View, LayoutView, Button, Modal, TextInput, TextDisplay, Select, ChannelSelect, UserSelect, RoleSelect, Label,
+                        Checkbox, Container, Section, Thumbnail, Separator, ActionRow, Item)
 from discord.ext import tasks
 
 from libs.persistence import Persistence
@@ -63,6 +65,12 @@ announcer = Announcer()
 INCLUDE = 'INCLUDE'
 EXCLUDE = 'EXCLUDE'
 INCLUDE_EXCLUDE: Literal = Literal[INCLUDE, EXCLUDE]
+# The commands' third choice, an event of just the user's, which others join by clicking Interested on it
+JUST_ME = 'JUST_ME'
+# The commands' choices for who takes part, by name
+PARTICIPANT_CHOICES = [app_commands.Choice(name="Just Me", value=JUST_ME),
+                       app_commands.Choice(name="Include User(s)", value=INCLUDE),
+                       app_commands.Choice(name="Exclude User(s)", value=EXCLUDE)]
 
 # Time in seconds to wait before making multi-event events
 AVAILABILITY_COOLDOWN_SECONDS = 30
@@ -105,7 +113,15 @@ DEFAULT_EVENT_TIMEOUT: timedelta = timedelta(days=DEFAULT_EVENT_TIMEOUT_DAYS)
 SCHEDULE_AGAIN_TIMEOUT_DAYS: int = 8
 SCHEDULE_AGAIN_TIMEOUT: timedelta = timedelta(days=SCHEDULE_AGAIN_TIMEOUT_DAYS)
 
-RESEND_INTERVAL_HOURS: int = 23
+RESEND_INTERVAL_HOURS: int = 24
+# Discord's longest inactivity before a thread is archived, in minutes
+THREAD_AUTO_ARCHIVE_MINUTES: int = 10080
+# Discord's error code for changing a message in an archived thread
+ARCHIVED_THREAD_ERROR_CODE: int = 50083
+# How long renaming a thread is waited on, since Discord only allows two renames every 10 minutes
+# and discord.py would otherwise wait out the limit
+THREAD_RENAME_TIMEOUT_SECONDS: int = 10
+
 RESEND_INTERVAL: timedelta = timedelta(hours=RESEND_INTERVAL_HOURS)
 
 # Time after an occurrence's end time to cancel it if it was never started
@@ -142,6 +158,11 @@ IMAGE_CLEANUP_MIN_AGE: timedelta = timedelta(minutes=10)
 
 def now() -> datetime:
     return datetime.now().astimezone().replace(second=0, microsecond=0)
+
+
+def get_thread_name(event_name: str) -> str:
+    """Gets the name of an event's thread, marked as the event's so that it doesn't look like any other thread."""
+    return f"Event: {event_name}"[:100]
 
 
 # When images were last cleaned up, None until the first cleanup
@@ -224,6 +245,10 @@ def migrate_legacy_data() -> None:
     logger.info(f"Split {legacy_persist.filename} into the event, user, and guild data files")
 
 
+# Guilds whose stages notify their members when the bot opens them for an event, set with /stagenotify
+stage_notification_guilds: set[int] = set()
+
+
 def load_settings() -> None:
     """
     Loads users' and guilds' saved settings, which don't depend on anything from Discord.
@@ -251,6 +276,8 @@ def load_settings() -> None:
             for text_channel_id, channel_engine in settings.get('channel_tts_engines', {}).items():
                 if channel_engine in announcer_lib.ENGINES:
                     announcer_lib.set_channel_engine(int(guild_id), int(text_channel_id), channel_engine)
+            if settings.get('stage_notifications') is True:
+                stage_notification_guilds.add(int(guild_id))
         except Exception as e:
             logger.error(f"Could not load saved settings of guild {guild_id}: {e}")
     client.settings_loaded = True
@@ -812,16 +839,16 @@ class SchedulerClient(Client):
             if events_data:
                 # Load started events first so the start buttons of events waiting on their location
                 # are built disabled, instead of enabled then disabled by the first update
-                for idx, event_data in enumerate(sorted(events_data.get('events', []), key=lambda data: not data.get('started', False))):
-                    if idx != 0:
-                        # Prevent rate limiting when loading data
-                        await asyncio.sleep(3)
+                # One at a time, and discord.py waits out any rate limit, so there's no need to space them out
+                for event_data in sorted(events_data.get('events', []), key=lambda data: not data.get('started', False)):
                     try:
                         event = await Event.from_dict(event_data)
                         if not event:
                             raise Exception('Failed to create event object')
                         client.events.append(event)
                         logger.info(f'[{event}] event loaded and added to client event list')
+                        # People who became interested in its guild events while the bot was offline
+                        await event.add_interested_users()
                     except Exception as e:
                         logger.error(f"[{event_data.get('name')}] Could not add event to client event list: {e}")
                         continue
@@ -830,10 +857,7 @@ class SchedulerClient(Client):
                     except Exception as e:
                         logger.error(f"[{event}] Error updating messages: {e}")
                 # Data saved before schedule again buttons were persisted has no entry
-                for idx, after_buttons_data in enumerate(events_data.get('schedule_again_events', [])):
-                    if idx != 0:
-                        # Prevent rate limiting when loading data
-                        await asyncio.sleep(1)
+                for after_buttons_data in events_data.get('schedule_again_events', []):
                     try:
                         after_buttons = await AfterButtons.from_dict(after_buttons_data)
                         logger.info(f'[{after_buttons.event}] schedule again buttons loaded and re-enabled')
@@ -870,6 +894,8 @@ class SchedulerClient(Client):
         for guild_id, overrides in announcer_lib.channel_engines.items():
             data.setdefault(str(guild_id), {})['channel_tts_engines'] = {str(text_channel_id): engine
                                                                          for text_channel_id, engine in overrides.items()}
+        for guild_id in stage_notification_guilds:
+            data.setdefault(str(guild_id), {})['stage_notifications'] = True
         return data
 
     async def setup_hook(self):
@@ -912,6 +938,13 @@ def handle_signal(signum, frame):
 
 
 async def cleanup():
+    # Stopping the update loop lets its current pass finish, which could edit the messages again after they're disabled,
+    # or after the client is closed
+    async with update_lock:
+        await disable_and_close()
+
+
+async def disable_and_close():
     for event in client.events:
         if event.availability_buttons is not None:
             event.availability_buttons.respond_button.disabled = True
@@ -935,6 +968,9 @@ async def cleanup():
     logger.info("Closing client")
     await client.close()
 
+
+# Held by each update pass and by shutdown, so shutdown waits for a pass in progress
+update_lock = asyncio.Lock()
 
 signal.signal(signal.SIGINT, handle_signal)
 signal.signal(signal.SIGTERM, handle_signal)
@@ -1003,6 +1039,12 @@ class Event:
         Member ids of participants who have been in the voice channel during the current occurrence.
     attendees_left_at: :class:`Optional[datetime]`
         When enough attendees were first out of the voice channel to end the event, None if they aren't.
+    voice_status_channel_id: :class:`Optional[int]`
+        The voice channel whose status the bot set to the running event's name, None if it hasn't set one.
+    thread_id: :class:`Optional[int]`
+        The event's discussion thread in its text channel, None if it doesn't have one.
+    interested_user_ids: :class:`set[int]`
+        Users the bot has seen marked interested in the event's guild events, the only ones that unmarking it unsubscribes.
     cancelled: :class:`bool`
         Indicator of whether or not the event has been cancelled entirely, rather than just one occurrence.
     scheduled_events: :class:`Optional[list]`
@@ -1061,6 +1103,9 @@ class Event:
                  availability_input_timer: Optional[datetime] = None,
                  attendee_ids: Optional[set[int]] = None,
                  attendees_left_at: Optional[datetime] = None,
+                 voice_status_channel_id: Optional[int] = None,
+                 thread_id: Optional[int] = None,
+                 interested_user_ids: Optional[set[int]] = None,
                  started_at: Optional[datetime] = None,
                  unresolved_participants: Optional[list[dict]] = None,
                  unresolved_scheduler_id: Optional[int] = 0,
@@ -1115,8 +1160,13 @@ class Event:
         self.created: bool = created
         self.started: bool = started
         self.ended: bool = False
+        # Whether the ended occurrence's guild event was ended in Discord rather than deleted, so its link still shows a card
+        self.guild_event_completed: bool = False
         self.attendee_ids: set[int] = attendee_ids if attendee_ids is not None else set()
         self.attendees_left_at: Optional[datetime] = attendees_left_at
+        self.voice_status_channel_id: Optional[int] = voice_status_channel_id
+        self.thread_id: Optional[int] = thread_id
+        self.interested_user_ids: set[int] = interested_user_ids if interested_user_ids is not None else set()
         self.cancelled: bool = False
         self.scheduled_events: list[ScheduledEvent] = scheduled_events if scheduled_events is not None else []
         self.reminder_flag: bool = reminder_flag
@@ -1227,7 +1277,7 @@ class Event:
             # Every guild event was deleted while the bot was offline
             if not self.scheduled_events and not self.start_times:
                 logger.warning(f"[{self}] No guild events or start times remain, removing")
-                self.remove()
+                await self.remove()
                 return
             if not self.started:
                 if await self.cancel_if_missed():
@@ -1275,7 +1325,8 @@ class Event:
             else:
                 if self.scheduled_events[0].status == EventStatus.cancelled:
                     await self.cancel(reason="Event cancelled manually.")
-                elif self.scheduled_events[0].status == EventStatus.ended:
+                # Unless it's being ended already, since the bot ends its guild event too
+                elif self.scheduled_events[0].status == EventStatus.ended and not self.ended:
                     await self.end(reason="Event ended manually.")
                 else:
                     await self.resubscribe_participants_in_voice_channel()
@@ -1502,7 +1553,10 @@ class Event:
         The link to the current occurrence's guild event, which Discord shows as a card with its details,
         or None while there isn't one to show.
         """
-        if not self.created or self.ended or self.cancelled or not self.scheduled_events:
+        if not self.created or self.cancelled or not self.scheduled_events:
+            return None
+        # A deleted guild event's link shows nothing
+        if self.ended and not self.guild_event_completed:
             return None
         return self.scheduled_events[0].url
 
@@ -1513,8 +1567,18 @@ class Event:
             return content
         return f"{content}\n{url}" if content else url
 
+    @staticmethod
+    def lead_with(lead: str, text: str) -> str:
+        """
+        Puts what a message is about before the rest of its content, usually mentions,
+        since a push notification's preview only shows the start of the content.
+        """
+        text = text.strip()
+        return f"{lead}\n{text}" if text else lead
+
     def get_reminder_message_content(self) -> str:
-        return self.add_guild_event_url(self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True))
+        mentions = self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
+        return self.add_guild_event_url(self.lead_with(f"Reminder: {self} starts soon", mentions))
 
     def get_reminder_message_embed(self) -> Embed:
         start_timestamp = int(self.start_times[0].timestamp())
@@ -1540,9 +1604,12 @@ class Event:
             return
         content = self.get_reminder_message_content()
         embed = self.get_reminder_message_embed()
-        self.reminder_message = await self.text_channel.send(content=content,
-                                                             embed=embed,
-                                                             reference=self.event_buttons_message)
+        channel = await self.get_message_channel()
+        # A reply has to be in the same channel, which an event buttons message sent before threads may not be
+        reference = self.event_buttons_message
+        if reference is not None and reference.channel.id != channel.id:
+            reference = None
+        self.reminder_message = await channel.send(content=content, embed=embed, reference=reference)
 
     async def ping_last_participant(self, exclude: Optional[list[Participant]] = None) -> None:
         """If one subscribed and unanswered person is remaining, send them a DM."""
@@ -1563,7 +1630,7 @@ class Event:
                               url=self.availability_message.jump_url)
                 # Their DMs may be closed, which mustn't fail the input of whoever answered
                 try:
-                    await unanswered_participant.member.send(embed=embed)
+                    await unanswered_participant.member.send(content=f"Waiting on you for {self}", embed=embed)
                 except Exception as e:
                     logger.warning(f"[{self}] Could not remind {unanswered_participant.name} to respond: {e}")
 
@@ -1572,7 +1639,7 @@ class Event:
             content = self.get_reminder_message_content()
             embed = self.get_reminder_message_embed()
             try:
-                await self.reminder_message.edit(content=content, embed=embed)
+                await self.edit_message(self.reminder_message, content=content, embed=embed)
             except DiscordServerError as e:
                 logger.error(f"[{self}] Discord server error while editing reminder message: {e}")
             except Exception as e:
@@ -1605,6 +1672,10 @@ class Event:
         async with get_location_start_lock(self.location_key):
             if self.started:
                 return True
+            # Cancelled while the update loop was on its way here
+            if self.cancelled:
+                logger.info(f"[{self}] Not starting, it was cancelled")
+                return False
             active_event = self.active_event_at_location
             if active_event is not None:
                 if not end_active_event:
@@ -1613,6 +1684,22 @@ class Event:
                 await active_event.end(reason=f"Event ended by {client.user} because {self} was started at its location.")
             logger.info(f"[{self}] Starting, reason: {reason}")
             return await self._start(reason)
+
+    async def move_guild_event_end_time(self) -> None:
+        """
+        Moves the started guild event's end time to follow its actual start, since Discord keeps the scheduled one
+        when it's started early or late, which would otherwise look like a change made in Discord.
+        """
+        scheduled_event = self.guild.get_scheduled_event(self.scheduled_events[0].id) or self.scheduled_events[0]
+        end_time = self.started_at + self.scheduled_duration
+        if scheduled_event.end_time is not None and abs(scheduled_event.end_time - end_time) <= GUILD_EVENT_TIME_TOLERANCE:
+            return
+        try:
+            edited = await scheduled_event.edit(end_time=end_time, reason="The event started at a different time than scheduled.")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to move its guild event's end time to follow its start: {e}")
+            return
+        self.remember_guild_event(edited)
 
     async def _start(self, reason: str) -> bool:
         """Starts the event, while holding its location's start lock."""
@@ -1624,6 +1711,10 @@ class Event:
         except Exception as e:
             logger.error(f"[{self}] Failed to start: {e}")
             return False
+        # Cancelled while its guild event was starting, the cancellation deletes the guild event
+        if self.cancelled:
+            logger.info(f"[{self}] Not starting, it was cancelled")
+            return False
         self.started_at = now()
         if not self.start_times:
             logger.warning(f"[{self}] Started without a start time, using the actual start")
@@ -1631,8 +1722,11 @@ class Event:
         self.started = True
         self.attendee_ids = set()
         self.attendees_left_at = None
+        await self.move_guild_event_end_time()
+        await self.update_voice_channel_status(reason)
         self.announce("starting")
-        self.event_buttons.convert()
+        if self.event_buttons is not None:
+            self.event_buttons.convert()
         await self.update_event_buttons_message()
         # Push back start times of all other events that share
         # this voice channel or participants to start after the end of this event
@@ -1672,9 +1766,16 @@ class Event:
         if self.voice_channel.instance is not None:
             logger.info(f"[{self}] {self.voice_channel.name} already has a live stage, starting the guild event without one")
             return False
+        # Requesting the notification without Mention Everyone fails to open the stage at all
+        notify = self.guild.id in stage_notification_guilds
+        if notify and not self.voice_channel.permissions_for(self.guild.me).mention_everyone:
+            logger.warning(f"[{self}] Opening the stage without notifying members, "
+                           f"the bot lacks Mention Everyone in {self.voice_channel.name}")
+            notify = False
         try:
             await self.voice_channel.create_instance(topic=self.name[:120],
                                                      scheduled_event=self.scheduled_events[0],
+                                                     send_start_notification=notify,
                                                      reason=reason)
         except Exception as e:
             logger.error(f"[{self}] Failed to open stage, starting the guild event without one: {e}")
@@ -1696,6 +1797,173 @@ class Event:
         except Exception as e:
             logger.error(f"[{self}] Failed to close stage: {e}")
 
+    async def update_voice_channel_status(self, reason: str) -> None:
+        """
+        Shows the running event's name as its voice channel's status, so the channel list shows what's happening there,
+        and clears the status the bot set on a channel the event moved out of.
+        Stages show the event as their topic instead, and typed locations have no channel.
+        """
+        channel = self.voice_channel
+        running = (self.started and not self.ended and not self.cancelled
+                   and not self.is_external and not self.is_stage and channel is not None)
+        if self.voice_status_channel_id is not None and (not running or channel.id != self.voice_status_channel_id):
+            await self.clear_voice_channel_status(reason)
+        if not running:
+            return
+        if not channel.permissions_for(self.guild.me).set_voice_channel_status:
+            logger.info(f"[{self}] Not setting the status of {channel.name}, the bot lacks Set Voice Channel Status there")
+            return
+        try:
+            await channel.edit(status=self.name, reason=reason)
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to set the status of {channel.name}: {e}")
+            return
+        self.voice_status_channel_id = channel.id
+        logger.info(f"[{self}] Set the status of {channel.name}")
+
+    async def clear_voice_channel_status(self, reason: str) -> None:
+        """Clears the voice channel status the bot set for the event, if it set one."""
+        channel_id, self.voice_status_channel_id = self.voice_status_channel_id, None
+        if channel_id is None:
+            return
+        # Gone with its status if it was deleted
+        channel = self.guild.get_channel(channel_id)
+        if channel is None:
+            return
+        try:
+            await channel.edit(status=None, reason=reason)
+            logger.info(f"[{self}] Cleared the status of {channel.name}")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to clear the status of {channel.name}: {e}")
+
+    async def ensure_thread(self) -> None:
+        """
+        Starts the event's thread in its text channel, where its messages are sent, if it doesn't have one.
+        """
+        if self.thread_id is not None:
+            return
+        if not self.text_channel.permissions_for(self.guild.me).create_public_threads:
+            logger.info(f"[{self}] Not starting a thread, the bot lacks Create Public Threads in #{self.text_channel.name}")
+            return
+        try:
+            thread = await self.text_channel.create_thread(name=get_thread_name(self.name),
+                                                           type=ChannelType.public_thread,
+                                                           auto_archive_duration=THREAD_AUTO_ARCHIVE_MINUTES,
+                                                           reason="Thread for the event's messages.")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to start a thread: {e}")
+            return
+        self.thread_id = thread.id
+        logger.info(f"[{self}] Started thread")
+
+    def forget_messages_in(self, channel_id: int) -> None:
+        """Forgets the event's messages that were in a deleted channel or thread, so that new ones are sent."""
+        if self.availability_message is not None and self.availability_message.channel.id == channel_id:
+            self.availability_message = None
+        if self.event_buttons_message is not None and self.event_buttons_message.channel.id == channel_id:
+            self.event_buttons_message = None
+        if self.reminder_message is not None and self.reminder_message.channel.id == channel_id:
+            self.reminder_message = None
+
+    async def get_message_channel(self):
+        """
+        Gets where the event's messages are sent: its thread, started if it doesn't have one and reopened if it was archived
+        for inactivity, or its text channel if it can't have one.
+        """
+        await self.ensure_thread()
+        thread = await self.get_thread()
+        if thread is None and self.thread_id is None:
+            # It was deleted, so a new one is started
+            await self.ensure_thread()
+            thread = await self.get_thread()
+        if thread is None:
+            return self.text_channel
+        if thread.name != get_thread_name(self.name):
+            # Scheduled again under a new name in the same thread
+            await self.rename_thread()
+        else:
+            await self.unarchive_thread(thread)
+        return thread
+
+    async def unarchive_thread(self, thread) -> None:
+        """Reopens the event's thread if Discord archived it for inactivity, so that its messages can be changed."""
+        if not thread.archived:
+            return
+        try:
+            await thread.edit(archived=False, reason="The event is still going.")
+            logger.info(f"[{self}] Reopened its thread")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to reopen its thread: {e}")
+
+    async def edit_message(self, message: Message, **kwargs) -> Message:
+        """Edits one of the event's messages, reopening its thread first if Discord archived it for inactivity."""
+        try:
+            return await message.edit(**kwargs)
+        except HTTPException as e:
+            if getattr(e, "code", None) != ARCHIVED_THREAD_ERROR_CODE:
+                raise
+        thread = await self.get_thread()
+        if thread is not None:
+            await self.unarchive_thread(thread)
+        return await message.edit(**kwargs)
+
+    async def get_thread(self):
+        """Gets the event's discussion thread, which isn't cached once archived, or None if it's gone."""
+        if self.thread_id is None:
+            return None
+        thread = self.guild.get_thread(self.thread_id)
+        if thread is not None:
+            return thread
+        try:
+            return await self.guild.fetch_channel(self.thread_id)
+        except NotFound:
+            self.thread_id = None
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to get its discussion thread: {e}")
+        return None
+
+    async def rename_thread(self, name: Optional[str] = None, required: bool = False) -> None:
+        """
+        Renames the event's thread for the event's name, reopening it if it was archived for inactivity.
+
+        Arguments
+        ---------
+        name: :class:`Optional[str]`
+            The event name to name it for, the event's current name by default.
+        required: :class:`bool`
+            Whether failing to rename it raises, instead of being logged.
+
+        Raises
+        ------
+        Exception:
+            If it's required and couldn't be renamed.
+        """
+        thread = await self.get_thread()
+        if thread is None:
+            return
+        try:
+            await asyncio.wait_for(thread.edit(name=get_thread_name(name or self.name), archived=False, reason="Event renamed."),
+                                   timeout=THREAD_RENAME_TIMEOUT_SECONDS)
+        except Exception as e:
+            if isinstance(e, asyncio.TimeoutError):
+                problem = "Discord only allows renaming it twice every 10 minutes, try again later"
+            else:
+                problem = str(e)
+            if required:
+                raise Exception(f"the event's thread couldn't be renamed ({problem})") from e
+            logger.warning(f"[{self}] Failed to rename its thread: {problem}")
+
+    async def archive_thread(self) -> None:
+        """Archives the event's thread once the event is over and nothing in it can be pressed. Posting in it reopens it."""
+        thread = await self.get_thread()
+        if thread is None or thread.archived:
+            return
+        try:
+            await thread.edit(archived=True, reason="The event is over.")
+            logger.info(f"[{self}] Archived its discussion thread")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to archive its discussion thread: {e}")
+
     async def start_if_participants_in_vc(self) -> None:
         """
         Starts the event if all of the participants are in the voice channel
@@ -1705,6 +1973,9 @@ class Event:
         if now() < self.start_times[0] - timedelta(minutes=REMINDER_TIME_MINUTES):
             return
         if self.location_has_active_event:
+            return
+        # Everyone is trivially in the voice channel when nobody is left, which is cancelling the event instead
+        if not any(not participant.is_bot for participant in self.subscribed_participants):
             return
         if self.is_external:
             if now() >= self.start_times[0]:
@@ -1733,24 +2004,25 @@ class Event:
         self.ended = True
         self.announce("ending")
         await self.close_stage(reason)
-        # Delete scheduled event
+        await self.clear_voice_channel_status(reason)
+        # Ended rather than deleted, so its link keeps showing a card of the ended event
         try:
-            await self.delete_guild_event(self.scheduled_events[0], reason=reason)
+            self.guild_event_completed = await self.complete_guild_event(self.scheduled_events[0], reason=reason)
         except Exception as e:
-            logger.error(f"[{self}] Error in event control end button callback while ending scheduled event: {e}")
+            logger.error(f"[{self}] Error ending its guild event: {e}")
         # Update event buttons message
         self.event_buttons = None
         if self.event_buttons_message is not None:
-            await self.event_buttons_message.unpin()
+            await unpin_legacy_message(self.event_buttons_message)
             end_time: datetime = now()
             content = self.get_event_buttons_message_content(end_time)
             embeds = self.get_event_buttons_message_embeds(end_time)
             buttons = None if (self.has_more_events or forget) else self.get_after_buttons()
             try:
                 if buttons is not None:
-                    buttons.message = await self.event_buttons_message.edit(content=content, embeds=embeds, view=buttons)
+                    buttons.message = await self.edit_message(self.event_buttons_message, content=content, embeds=embeds, view=buttons)
                 else:
-                    await self.event_buttons_message.edit(content=content, embeds=embeds, view=None)
+                    await self.edit_message(self.event_buttons_message, content=content, embeds=embeds, view=None)
             except Exception as e:
                 logger.error(f"[{self}] Error in event control end button callback while editing event buttons message: {e}")
             self.event_buttons_message = None
@@ -1856,12 +2128,13 @@ class Event:
             self.event_buttons = None
             self.started = False
             self.ended = False
+            self.guild_event_completed = False
             self.started_at = None
             await self.update_event_buttons_message()
             logger.info(f"[{self}] Next event starts at {self.start_times[0]}")
         else:
             logger.info(f"[{self}] Last event ended")
-            self.remove()
+            await self.remove()
 
     async def move_first_start_time(self, start_time: datetime) -> None:
         """
@@ -1966,7 +2239,7 @@ class Event:
             return (self.availability_input_timer + timedelta(seconds=AVAILABILITY_COOLDOWN_SECONDS)) <= datetime.now().astimezone()
         return False
 
-    def get_general_embed(self, end_time: Optional[datetime] = None, card: bool = False) -> Embed:
+    def get_general_embed(self, end_time: Optional[datetime] = None, card: bool = False, listed: bool = False) -> Embed:
         """
         Gets the general embed for the event with status, image thumbnail, duration, location, etc.
 
@@ -1975,8 +2248,11 @@ class Event:
         end_time: :class:`Optional[datetime]`
             If the event has ended, includes the provided end time in the embed.
         card: :class:`bool`
-            Whether the message shows the guild event's card, which already shows
-            the name, image, location, and next start time, so the embed leaves them out.
+            Whether the message shows the guild event's card, which already shows the name, image, location,
+            description, and next start time, so the embed leaves them out, with a status only when it's news.
+        listed: :class:`bool`
+            Whether the event is listed with others, whose footers would run together,
+            so who scheduled it is a field instead.
 
         Returns
         -------
@@ -2005,9 +2281,13 @@ class Event:
                             inline=False)
         else:
             if end_time is None and not self.started:
-                # In the description so the relative timestamp keeps updating while Discord is out of focus
+                # Worked out in the description, then moved to the Status field below
                 if self.mins_until_start >= 0:
-                    embed.description = f"Starts {print_time_until(self.start_times[0])}"
+                    if not card:
+                        embed.description = f"Starts {print_time_until(self.start_times[0])}"
+                    else:
+                        # The card shows the start time and description, and "Event created" adds nothing
+                        embed.description = None
                 else:
                     embed.description = f"Scheduled start time was {print_time_until(self.start_times[0])}"
             # Event is in progress
@@ -2026,13 +2306,26 @@ class Event:
             # The card shows the next occurrence, so a single one isn't listed
             if len(self.start_times) > (1 if card else 0):
                 # Scheduled starts, a started occurrence's actual start is shown above
-                start_times = ""
-                for start_time in self.start_times:
-                    start_times += f"{print_date_time(start_time)}\n"
                 embed.add_field(name="Occurrences",
-                                value=start_times,
+                                value="\n".join(print_date_time(start_time) for start_time in self.start_times),
                                 inline=False)
             embed.timestamp = self.current_start_time
+        # The status worked out above becomes its own field, so that the description can be the event's own
+        status = embed.description
+        if card:
+            # The card shows the description and counts down to the start, so only what it doesn't say is shown
+            embed.description = None
+            if status and (self.started or end_time is not None or self.mins_until_start < 0):
+                embed.insert_field_at(0, name="Status", value=status, inline=False)
+        else:
+            embed.description = self.description or None
+            embed.insert_field_at(0, name="Status", value=status, inline=False)
+        if listed:
+            if self.rescheduler:
+                embed.add_field(name="Rescheduled by", value=str(self.rescheduler), inline=False)
+            elif self.scheduler:
+                embed.add_field(name="Scheduled by", value=str(self.scheduler), inline=False)
+            return embed
         if self.scheduler:
             if self.scheduler.member.avatar:
                 embed.set_footer(text=f"Scheduled by {self.scheduler}",
@@ -2171,6 +2464,125 @@ class Event:
             member = self.guild.get_member(user.id)
             participant = Participant(member=member)
             self.participants.append(participant)
+
+    async def add_interested_user(self, user: User, resubscribe: bool = True, update_message: bool = True) -> bool:
+        """
+        Adds someone who marked themselves interested in one of the event's guild events as a participant,
+        if they can see the event's text channel and, unless it's at an external location, its voice channel.
+        Bots are never added. Joiners have answered, like attached events' participants, since the event's time is already set.
+
+        Arguments
+        ---------
+        user: :class:`User` or :class:`Member`
+            The interested user.
+        resubscribe: :class:`bool`
+            Whether interest resubscribes them if they're an unsubscribed participant.
+            Off when syncing interest that may predate their unsubscribing.
+        update_message: :class:`bool`
+            Whether to update the event buttons message when they're added or resubscribed.
+
+        Returns
+        -------
+        True:
+            If they were added or resubscribed.
+        """
+        if user.bot:
+            return False
+        participant = next((participant for participant in self.participants if participant.member.id == user.id), None)
+        if participant is not None:
+            if participant.subscribed or not resubscribe:
+                return False
+            participant.subscribed = True
+            logger.info(f"[{self}] {participant.member.name} resubscribed by marking themselves interested")
+        else:
+            try:
+                member = await find_member(self.guild, user.id)
+            except NotFound:
+                return False
+            if not can_see_channel(self.text_channel, member):
+                return False
+            if not self.is_external and self.voice_channel is not None \
+                    and not self.voice_channel.permissions_for(member).view_channel:
+                return False
+            self.participants.append(Participant(member=member, answered=True))
+            logger.info(f"[{self}] {member.name} joined by marking themselves interested")
+        if update_message:
+            await self.update_event_buttons_message()
+        return True
+
+    async def add_interested_users(self) -> bool:
+        """
+        Adds everyone interested in the event's guild events as participants, e.g. those who became interested
+        while the bot was offline. Unsubscribed participants stay unsubscribed. Doesn't update the event's messages.
+
+        Returns
+        -------
+        True:
+            If anyone was added.
+        """
+        added = False
+        for scheduled_event in list(self.scheduled_events):
+            try:
+                async for user in scheduled_event.users(limit=None):
+                    self.interested_user_ids.add(user.id)
+                    if await self.add_interested_user(user, resubscribe=False, update_message=False):
+                        added = True
+            except Exception as e:
+                logger.warning(f"[{self}] Could not get the interested users of guild event {scheduled_event.id}: {e}")
+        return added
+
+    async def is_interested_in_another_date(self, user: User, guild_event_id: int) -> bool:
+        """
+        Indicates whether the user is interested in any of the event's guild events other than the one given.
+        A guild event whose interested users can't be listed counts as one they're interested in,
+        so that nobody is unsubscribed without it being certain they've lost interest.
+        """
+        for scheduled_event in list(self.scheduled_events):
+            if scheduled_event.id == guild_event_id:
+                continue
+            try:
+                async for interested_user in scheduled_event.users(limit=None):
+                    if interested_user.id == user.id:
+                        return True
+            except Exception as e:
+                logger.warning(f"[{self}] Could not get the interested users of guild event {scheduled_event.id}: {e}")
+                return True
+        return False
+
+    async def unsubscribe_uninterested_user(self, user: User, guild_event_id: int) -> bool:
+        """
+        Unsubscribes a participant who unmarked themselves as interested in one of the event's guild events,
+        unless they're still interested in another of its dates, or they're in the voice channel during the event,
+        which would resubscribe them right away.
+
+        Arguments
+        ---------
+        user: :class:`User` or :class:`Member`
+            The user who is no longer interested.
+        guild_event_id: :class:`int`
+            The ID of the guild event they're no longer interested in.
+
+        Returns
+        -------
+        True:
+            If they were unsubscribed.
+        """
+        # Only interest the bot saw being marked counts, since an event can start before anyone has time to mark it
+        if user.id not in self.interested_user_ids:
+            logger.info(f"[{self}] Ignoring {user.name} unmarking interest that the bot never saw marked")
+            return False
+        self.interested_user_ids.discard(user.id)
+        participant = next((participant for participant in self.participants if participant.member.id == user.id), None)
+        if participant is None or not participant.subscribed or self.in_voice_channel_during_event(participant):
+            return False
+        if await self.is_interested_in_another_date(user, guild_event_id):
+            logger.info(f"[{self}] {participant.member.name} unmarked a date as interested, but is still interested in another")
+            return False
+        participant.subscribed = False
+        logger.info(f"[{self}] {participant.member.name} unsubscribed by unmarking themselves as interested")
+        if not await self.cancel_if_everyone_unsubscribed():
+            await self.update_event_buttons_message()
+        return True
 
     def is_participant(self, user: User) -> bool:
         """Indicates whether the user is a participant of the event."""
@@ -2406,23 +2818,23 @@ class Event:
         Returns
         -------
         output: :class:`str`
-            The content string for the availability message.
+            The content string for the availability message, starting with what it's about for notifications.
         """
-        output = ""
+        output = f"Scheduling {self}"
         if not self.everyone_answered:
             mentions = self.get_names_string(subscribed_only=True, unanswered_only=True, mention=True)
             if mentions.strip() == "" and self.multi_event and self.input_timer_running:
-                output += f"\n\nWaiting {AVAILABILITY_COOLDOWN_SECONDS} second"
+                output += f"\nWaiting {AVAILABILITY_COOLDOWN_SECONDS} second"
                 if AVAILABILITY_COOLDOWN_SECONDS != 1:
                     output += "s"
                 output += " for additional multi event availabilities."
             else:
-                output += f"\n\nWaiting for a response from:\n{mentions}"
+                output += f"\nWaiting for a response from:\n{mentions}"
         elif self.scheduling_status == "No common availability":
             mentions = self.get_names_string(subscribed_only=True, mention=True)
-            output += f"\n\nWaiting for additional availability from:\n{mentions}"
+            output += f"\nWaiting for additional availability from:\n{mentions}"
         else:
-            output += "\n\nEveryone has responded."
+            output += "\nEveryone has responded."
         return output
 
     def get_availability_request_embeds(self) -> list[Embed]:
@@ -2485,16 +2897,15 @@ class Event:
         content: :class:`str`
             The content for the event buttons message.
         """
-        if not self.started:
-            if self.reminder_flag:
-                content = self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True)
-            else:
-                content = self.get_names_string(subscribed_only=True, mention=True)
-        else:
-            content = ""
-        # The guild event is deleted once the occurrence ends
         if end_time is not None:
-            return content
+            content = f"Ended {self}"
+        elif self.started:
+            content = f"Started {self}"
+        elif self.reminder_flag:
+            content = self.lead_with(f"Created {self}",
+                                     self.get_names_string(subscribed_only=True, mention=True, not_in_voice_channel_only=True))
+        else:
+            content = self.lead_with(f"Created {self}", self.get_names_string(subscribed_only=True, mention=True))
         return self.add_guild_event_url(content)
 
     def get_event_buttons_message_embeds(self, end_time: Optional[datetime] = None) -> list[Embed]:
@@ -2517,11 +2928,19 @@ class Event:
             self.duration = end_time - self.current_start_time
         try:
             # The guild event's card shows what the embed would repeat
-            card = end_time is None and self.guild_event_url is not None
+            card = self.guild_event_url is not None
             embeds = [self.get_general_embed(end_time=end_time, card=card)]
         finally:
             self.duration = planned_duration
+        # Interested on the card joins the event, which isn't obvious when it's just one person's
+        if card and end_time is None and self.is_solo:
+            embeds[0].add_field(name="Join", value="Anyone in this channel can join by clicking **Interested** on the event.", inline=False)
         return embeds
+
+    @property
+    def is_solo(self) -> bool:
+        """Indicates whether only one person takes part in the event, bots aside."""
+        return len([participant for participant in self.participants if not participant.is_bot]) == 1
 
     async def update_messages(self) -> None:
         """
@@ -2550,38 +2969,29 @@ class Event:
             if rescheduler is not None:
                 self.scheduler = None
                 self.rescheduler = rescheduler
-            content = self.get_availability_request_content()
-            embeds = self.get_availability_request_embeds()
             if self.availability_buttons is None:
                 self.availability_buttons = AvailabilityButtons(event=self)
+            else:
+                self.availability_buttons.render()
             # Send a new message
             if self.availability_message is None:
-                self.availability_message = await self.text_channel.send(content=content,
-                                                                         embeds=embeds,
-                                                                         view=self.availability_buttons)
+                self.availability_message = await (await self.get_message_channel()).send(view=self.availability_buttons)
+            # Sent by an older version of the bot, without Components V2, which it can't be edited into
+            elif not is_layout_message(self.availability_message):
+                logger.info(f'[{self}] Replacing availability message sent without Components V2')
+                old_message = self.availability_message
+                self.availability_message = await (await self.get_message_channel()).send(view=self.availability_buttons)
                 try:
-                    await self.availability_message.pin()
-                except DiscordServerError:
-                    pass
+                    await old_message.delete()
                 except Exception as e:
-                    logger.error(f'[{self}] Failed to pin availability message: {e}')
+                    logger.warning(f'[{self}] Failed to delete the old availability message: {e}')
             # Update existing message
             else:
                 try:
-                    await self.availability_message.edit(content=content,
-                                                         embeds=embeds,
-                                                         view=self.availability_buttons)
+                    await self.edit_message(self.availability_message, view=self.availability_buttons)
                 except NotFound as e:
                     logger.warning(f'[{self}] Availability message not found, sending a new one: {e}')
-                    self.availability_message = await self.text_channel.send(content=content,
-                                                                             embeds=embeds,
-                                                                             view=self.availability_buttons)
-                    try:
-                        await self.availability_message.pin()
-                    except DiscordServerError:
-                        pass
-                    except Exception as e:
-                        logger.error(f'[{self}] Failed to pin availability message: {e}')
+                    self.availability_message = await (await self.get_message_channel()).send(view=self.availability_buttons)
                 except Exception as e:
                     logger.error(f'[{self}] Failed to edit availability message: {e}')
 
@@ -2604,32 +3014,21 @@ class Event:
                 self.event_buttons = EventButtons(self)
             # Send a new message
             if self.event_buttons_message is None:
-                self.event_buttons_message = await self.text_channel.send(content=content,
-                                                                          embeds=embeds,
-                                                                          view=self.event_buttons)
-                try:
-                    await self.event_buttons_message.pin()
-                except DiscordServerError:
-                    pass
-                except Exception as e:
-                    logger.error(f'[{self}] Failed to pin event buttons message: {e}')
+                self.event_buttons_message = await (await self.get_message_channel()).send(content=content,
+                                                                                           embeds=embeds,
+                                                                                           view=self.event_buttons)
             # Edit existing message
             else:
                 try:
-                    await self.event_buttons_message.edit(content=content,
-                                                          embeds=embeds,
-                                                          view=self.event_buttons)
+                    await self.edit_message(self.event_buttons_message,
+                                            content=content,
+                                            embeds=embeds,
+                                            view=self.event_buttons)
                 except NotFound as e:
                     logger.warning(f'[{self}] Event buttons message not found, sending a new one: {e}')
-                    self.event_buttons_message = await self.text_channel.send(content=content,
-                                                                              embeds=embeds,
-                                                                              view=self.event_buttons)
-                    try:
-                        await self.event_buttons_message.pin()
-                    except DiscordServerError:
-                        pass
-                    except Exception as e:
-                        logger.error(f'[{self}] Failed to pin availability message: {e}')
+                    self.event_buttons_message = await (await self.get_message_channel()).send(content=content,
+                                                                                               embeds=embeds,
+                                                                                               view=self.event_buttons)
                 except Exception as e:
                     logger.error(f'[{self}] Failed to edit event buttons message: {e}')
 
@@ -2678,8 +3077,17 @@ class Event:
         return embed
 
     def get_after_buttons(self) -> View:
+        """Gets the Schedule Again buttons for the event's ended message, which stays classic to keep its event card."""
         if not self.after_buttons:
             self.after_buttons = AfterButtons(self)
+        return self.after_buttons
+
+    def get_cancel_buttons(self, content: str, reason: str, canceller: str) -> "LayoutAfterButtons":
+        """Gets the Schedule Again buttons laid out with the event's cancellation message."""
+        if self.after_buttons is not None and self.after_buttons in client.schedule_again_events:
+            # Classic ones from an ending can't go on a Components V2 message
+            client.schedule_again_events.remove(self.after_buttons)
+        self.after_buttons = LayoutAfterButtons(self, content=content, reason=reason, canceller=canceller)
         return self.after_buttons
 
     async def cancel(self, reason: Optional[str] = "", canceller: Optional[str] = "", schedule_again: Optional[bool] = False) -> None:
@@ -2701,13 +3109,12 @@ class Event:
         # Set before any awaits so concurrent callbacks and the update loop see it
         if self.on_last_occurrence:
             self.cancelled = True
-        content = self.get_names_string(subscribed_only=True, mention=True)
-        embed = self.get_cancel_embed(reason, canceller)
-        buttons = self.get_after_buttons() if schedule_again and self.cancelled else None
-        if buttons:
-            buttons.message = await self.text_channel.send(content=content, embed=embed, view=buttons)
+        content = self.lead_with(f"Cancelled {self}", self.get_names_string(subscribed_only=True, mention=True))
+        if schedule_again and self.cancelled:
+            buttons = self.get_cancel_buttons(content, reason, canceller)
+            buttons.message = await (await self.get_message_channel()).send(view=buttons)
         else:
-            await self.text_channel.send(content=content, embed=embed)
+            await (await self.get_message_channel()).send(view=laid_out(content, [self.get_cancel_embed(reason, canceller)]))
         # An event reset to scheduling after a manual cancellation can still have its event buttons message
         await self.delete_availability_message()
         await self.delete_event_buttons_message()
@@ -2716,6 +3123,7 @@ class Event:
             await self.delete_voice_channel_prompt()
         if self.started:
             await self.close_stage(f"Cancelled by {canceller}: {reason}")
+        await self.clear_voice_channel_status(f"Cancelled by {canceller}: {reason}")
         try:
             if len(self.scheduled_events) > 0:
                 await self.delete_guild_event(self.scheduled_events[0], reason=f"Cancelled by {canceller}: {reason}")
@@ -2853,7 +3261,8 @@ class Event:
         if 0 in indices:
             await self.delete_reminder_message()
             self.reminder_flag = bool(self.start_times[0] < (now() + timedelta(minutes=REMINDER_TIME_MINUTES)))
-        content = self.get_names_string(subscribed_only=True, mention=True)
+        dates = "a date" if len(cancelled_times) == 1 else f"{len(cancelled_times)} dates"
+        content = self.lead_with(f"Cancelled {dates} of {self}", self.get_names_string(subscribed_only=True, mention=True))
         embed = self.get_cancel_embed(reason, canceller)
         if len(cancelled_times) == 1:
             embed.title = "Occurrence Cancelled"
@@ -2861,7 +3270,7 @@ class Event:
             embed.title = "Occurrences Cancelled"
         embed.description = f"The following occurrences of {self} have been cancelled:\n"
         embed.description += "\n".join(print_date_time(cancelled_time) for cancelled_time in cancelled_times)
-        await self.text_channel.send(content=content, embed=embed)
+        await (await self.get_message_channel()).send(view=laid_out(content, [embed]))
         logger.info(f"[{self}] Cancelled {len(cancelled_times)} occurrence(s), next starts at {self.start_times[0]}")
         # Restore availability taken by the cancelled occurrences, then take it again for the remaining ones
         availability_states = get_availability_states()
@@ -2886,6 +3295,7 @@ class Event:
         self.cancelled = True
         if self.started:
             await self.close_stage(f"Cancelled by {client.user}: {reason}")
+        await self.clear_voice_channel_status(f"Cancelled by {client.user}: {reason}")
         for scheduled_event in self.scheduled_events:
             try:
                 await self.delete_guild_event(scheduled_event, reason=f"Cancelled by {client.user}: {reason}")
@@ -2894,7 +3304,7 @@ class Event:
         if self.voice_channel_prompt is not None:
             self.voice_channel_prompt.stop()
             self.voice_channel_prompt = None
-        self.remove()
+        await self.remove()
         # Restore availability taken by this event
         availability_states = get_availability_states()
         for event in client.events:
@@ -2958,7 +3368,7 @@ class Event:
             return False
         self.voice_channel_prompt_checked_at = now()
         try:
-            await self.text_channel.fetch_message(prompt.message.id)
+            await prompt.message.channel.fetch_message(prompt.message.id)
         except NotFound:
             logger.info(f"[{self}] Voice channel prompt message was deleted, sending a new one")
             return True
@@ -2984,9 +3394,10 @@ class Event:
         embed = Embed(title="Voice Channel Deleted",
                       description=f"The {kind} for **{self}** has been deleted.\n{instructions}",
                       color=Color.orange())
-        prompt.message = await self.text_channel.send(content=self.get_names_string(subscribed_only=True, mention=True) if mention else None,
-                                                      embed=embed,
-                                                      view=prompt)
+        mentions = self.get_names_string(subscribed_only=True, mention=True) if mention else ""
+        prompt.message = await (await self.get_message_channel()).send(content=self.lead_with(f"Voice channel deleted for {self}", mentions),
+                                                                       embed=embed,
+                                                                       view=prompt)
         self.voice_channel_prompt = prompt
         self.voice_channel_prompt_checked_at = now()
         logger.info(f"[{self}] Sent voice channel prompt")
@@ -3020,9 +3431,9 @@ class Event:
         self.location = None
         await self.delete_voice_channel_prompt()
         logger.info(f"[{self}] Moved to voice channel {voice_channel.name} by {mover}")
-        await self.text_channel.send(embed=Embed(title="Voice Channel Changed",
-                                                 description=f"{mover} moved **{self}** to {voice_channel.mention}.",
-                                                 color=Color.blue()))
+        await (await self.get_message_channel()).send(embed=Embed(title="Voice Channel Changed",
+                                                      description=f"{mover} moved **{self}** to {voice_channel.mention}.",
+                                                      color=Color.blue()))
         await self.update_messages()
 
     async def resolve_participants(self) -> bool:
@@ -3077,10 +3488,13 @@ class Event:
         """Indicates whether the event's voice channel was deleted and a new one hasn't been chosen yet."""
         return self.location in DELETED_CHANNEL_LOCATIONS
 
-    def remove(self) -> None:
+    async def remove(self) -> None:
         """
-        Deletes the event's image file and removes the event from the client's event list.
+        Deletes the event's image file, archives its thread, and removes the event from the client's event list.
+        A thread whose Schedule Again buttons can still be pressed is archived once they're gone instead.
         """
+        if self.after_buttons is None or self.after_buttons not in client.schedule_again_events:
+            await self.archive_thread()
         self.delete_image_file()
         if self in client.events:
             client.events.remove(self)
@@ -3212,7 +3626,7 @@ class Event:
                           description="Your availability has expired or was taken by another event.",
                           url=self.availability_message.jump_url if self.availability_message else None)
             try:
-                await participant.member.send(embed=embed)
+                await participant.member.send(content=f"Your availability for {self} expired", embed=embed)
             except Exception as e:
                 logger.error(f"[{self}] Failed to send expired availability message to {participant.name}: {e}")
 
@@ -3344,6 +3758,36 @@ class Event:
                 self.remember_guild_event(await scheduled_event.edit(description=None))
             except Exception as e:
                 logger.warning(f"[{self}] Error removing placeholder guild event description: {e}")
+
+    async def complete_guild_event(self, scheduled_event: ScheduledEvent, reason: str) -> bool:
+        """
+        Ends the current occurrence's guild event in Discord, so that its link keeps showing a card of the ended event.
+        One that can't be ended, such as one that never started in Discord, is deleted instead.
+
+        Returns
+        -------
+        completed: :class:`bool`
+            True if the guild event has ended in Discord, False if it was deleted.
+        """
+        # The guild's copy, since the copy discord.py returned when it was started still says it's scheduled
+        guild_event = self.guild.get_scheduled_event(scheduled_event.id) or scheduled_event
+        # Ended in Discord, or by closing its stage
+        if guild_event.status == EventStatus.ended:
+            return True
+        if guild_event.status == EventStatus.active:
+            try:
+                await guild_event.end(reason=reason)
+                return True
+            except Exception as e:
+                # Closing its stage ends it too, possibly before Discord said so
+                try:
+                    if (await self.guild.fetch_scheduled_event(scheduled_event.id)).status == EventStatus.ended:
+                        return True
+                except Exception:
+                    pass
+                logger.warning(f"[{self}] Could not end its guild event, deleting it instead: {e}")
+        await self.delete_guild_event(scheduled_event, reason=reason)
+        return False
 
     async def delete_guild_event(self, scheduled_event: ScheduledEvent, reason: str) -> None:
         """Deletes one of the event's guild events, remembering that the bot did so that it isn't recreated."""
@@ -3719,7 +4163,7 @@ class Event:
         event_availability_message = None
         if event_availability_message_id != 0:
             try:
-                event_availability_message = await event_text_channel.fetch_message(event_availability_message_id)
+                event_availability_message = await fetch_event_message(event_guild, event_text_channel, data.get("thread_id"), event_availability_message_id)
             except NotFound:
                 event_availability_message_id = 0
                 logger.warning(f"[{event_name}] availability message not found")
@@ -3732,7 +4176,7 @@ class Event:
         event_event_buttons_message = None
         if event_event_buttons_message_id != 0:
             try:
-                event_event_buttons_message = await event_text_channel.fetch_message(event_event_buttons_message_id)
+                event_event_buttons_message = await fetch_event_message(event_guild, event_text_channel, data.get("thread_id"), event_event_buttons_message_id)
             except NotFound:
                 event_event_buttons_message_id = 0
                 logger.warning(f"[{event_name}] event buttons message not found")
@@ -3785,7 +4229,7 @@ class Event:
         event_reminder_message = None
         if event_reminder_message_id != 0:
             try:
-                event_reminder_message = await event_text_channel.fetch_message(event_reminder_message_id)
+                event_reminder_message = await fetch_event_message(event_guild, event_text_channel, data.get("thread_id"), event_reminder_message_id)
             except NotFound:
                 event_reminder_message_id = 0
                 logger.warning(f"[{event_name}] reminder message not found")
@@ -3809,7 +4253,7 @@ class Event:
         if event_created and not event_start_times:
             location_key = get_location_key(event_voice_channel, event_location)
             event_scheduled_events = sorted((guild_event for guild_event in event_guild.scheduled_events
-                                             if guild_event.name == event_name and get_location_key(*get_guild_event_location(guild_event)) == location_key),
+                                             if is_open_guild_event(guild_event) and guild_event.name == event_name and get_location_key(*get_guild_event_location(guild_event)) == location_key),
                                             key=lambda guild_event: guild_event.start_time)
             if not event_scheduled_events:
                 raise Exception(f'[{event_name}] No guild events or start times remain, discarding event')
@@ -3851,6 +4295,20 @@ class Event:
             logger.warning(f'Failed to read availability input timer data: {e}')
             event_availability_input_timer = None
 
+        # Missing from data saved before the bot set voice channel statuses
+        event_voice_status_channel_id = data.get("voice_status_channel_id")
+        if not isinstance(event_voice_status_channel_id, int):
+            event_voice_status_channel_id = None
+        # Missing from data saved before events had discussion threads
+        event_thread_id = data.get("thread_id")
+        if not isinstance(event_thread_id, int):
+            event_thread_id = None
+        # Missing from data saved before interest was tracked
+        event_interested_user_ids = data.get("interested_user_ids")
+        if not isinstance(event_interested_user_ids, list):
+            event_interested_user_ids = []
+        event_interested_user_ids = {user_id for user_id in event_interested_user_ids if isinstance(user_id, int)}
+
         # Attendees of the current occurrence, missing from data saved before they were tracked
         try:
             event_attendee_ids = set(data.get("attendee_ids", []))
@@ -3883,7 +4341,8 @@ class Event:
         event_voice_channel_prompt_message = None
         if event_voice_channel_deleted and data.get("voice_channel_prompt_message_id"):
             try:
-                event_voice_channel_prompt_message = await event_text_channel.fetch_message(data["voice_channel_prompt_message_id"])
+                event_voice_channel_prompt_message = await fetch_event_message(event_guild, event_text_channel, data.get("thread_id"),
+                                                                               data["voice_channel_prompt_message_id"])
             except Exception as e:
                 logger.warning(f"[{event_name}] voice channel prompt message not found, sending a new one: {e}")
 
@@ -3917,6 +4376,9 @@ class Event:
             availability_input_timer=event_availability_input_timer,
             attendee_ids=event_attendee_ids,
             attendees_left_at=event_attendees_left_at,
+            voice_status_channel_id=event_voice_status_channel_id,
+            thread_id=event_thread_id,
+            interested_user_ids=event_interested_user_ids,
             started_at=event_started_at,
             unresolved_participants=event_unresolved_participants,
             unresolved_scheduler_id=data["scheduler_id"],
@@ -4028,6 +4490,9 @@ class Event:
             'availability_input_timer': self.availability_input_timer.isoformat() if self.availability_input_timer is not None else None,
             'attendee_ids': sorted(self.attendee_ids),
             'attendees_left_at': self.attendees_left_at.isoformat() if self.attendees_left_at is not None else None,
+            'voice_status_channel_id': self.voice_status_channel_id,
+            'thread_id': self.thread_id,
+            'interested_user_ids': sorted(self.interested_user_ids),
             'started_at': self.started_at.isoformat() if self.started_at is not None else None,
             'voice_channel_prompt_message_id': voice_channel_prompt_message_id,
             'blocked_users': [blocked.to_dict() for blocked in self.blocked_users if self.is_blocked(blocked.member)]
@@ -4164,7 +4629,8 @@ class ScheduleAgainModal(Modal):
                              image_url=event_image_url,
                              description=event_description,
                              usernames=self.event.participants,
-                             duration=event_duration)
+                             duration=event_duration,
+                             thread_id=self.event.thread_id)
                 followup = await interaction.followup.send(content="Event created.",
                                                            silent=True,
                                                            ephemeral=True)
@@ -4184,7 +4650,8 @@ class ScheduleAgainModal(Modal):
                            image_url=event_image_url,
                            description=event_description,
                            usernames=", ".join([str(p.member.id) for p in self.event.participants]),
-                           duration=event_duration)
+                           duration=event_duration,
+                           thread_id=self.event.thread_id)
             followup = await interaction.followup.send(content="Event scheduling started.",
                                                        silent=True,
                                                        ephemeral=True)
@@ -4196,6 +4663,126 @@ class ScheduleAgainModal(Modal):
         await interaction.followup.send(content=f"Error scheduling again: {error}",
                                         ephemeral=True)
         logger.exception(f"[{self.event_name.value}] Error scheduling again: {error}")
+
+
+class ContextScheduleModal(Modal):
+    """
+    Represents the form a right-click command opens to schedule an event, prefilled from what was right-clicked.
+    A blank start time collects availability like /schedule, and a start time creates the event like /create.
+
+    Attributes
+    ----------
+    text_channel: :class:`TextChannel`
+        The channel the event is scheduled in.
+    usernames: :class:`Optional[str]`
+        The ids of the people to invite besides the scheduler, or None to invite everyone who can see the channel.
+    """
+
+    def __init__(self,
+                 text_channel: TextChannel,
+                 usernames: Optional[str] = None,
+                 name: str = "",
+                 location: str = "",
+                 description: str = "",
+                 *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.text_channel = text_channel
+        self.usernames = usernames
+        self.event_name = TextInput(label="Name",
+                                    default=name[:MAX_EVENT_NAME_LENGTH] or None,
+                                    max_length=MAX_EVENT_NAME_LENGTH)
+        self.event_location = TextInput(label="Location",
+                                        default=location[:MAX_LOCATION_LENGTH] or None,
+                                        placeholder="A voice or stage channel's name, or a place such as an address",
+                                        max_length=MAX_LOCATION_LENGTH)
+        self.event_duration = TextInput(label="Duration (Minutes)",
+                                        placeholder=f"0 to {MAX_EVENT_DURATION}, blank or \"0\" for automatic",
+                                        max_length=len(str(MAX_EVENT_DURATION)),
+                                        required=False)
+        self.event_start_time = TextInput(label="Start Time",
+                                          placeholder="Blank to collect availability, or ISO 8601 or a 24-hour time",
+                                          required=False)
+        self.event_description = TextInput(label="Description",
+                                           style=TextStyle.paragraph,
+                                           default=description[:MAX_DESCRIPTION_LENGTH] or None,
+                                           max_length=MAX_DESCRIPTION_LENGTH,
+                                           required=False)
+        self.add_item(self.event_name)
+        self.add_item(self.event_description)
+        self.add_item(self.event_location)
+        self.add_item(self.event_duration)
+        self.add_item(self.event_start_time)
+
+    async def on_submit(self, interaction: Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        event_name = self.event_name.value.strip()
+        logger.info(f"[{event_name}] Received right-click scheduling request from {interaction.user.name}")
+        try:
+            duration = int(self.event_duration.value or 0)
+            description = self.event_description.value.strip() or None
+            validate_event_options(event_name=event_name, duration=duration, description=description)
+            voice_channel, location = resolve_location(interaction.guild, self.event_location.value)
+            if self.event_start_time.value.strip():
+                # An automatic duration can't be worked out for a set start time
+                await create(event_name=event_name,
+                             guild=interaction.guild,
+                             text_channel=self.text_channel,
+                             voice_channel=voice_channel,
+                             location=location,
+                             start_time=parse_start_time(self.event_start_time.value.strip()),
+                             scheduler_id=interaction.user.id,
+                             description=description,
+                             usernames=self.usernames,
+                             duration=duration or DEFAULT_EVENT_DURATION)
+                content = f"Created {event_name}."
+            else:
+                await schedule(event_name=event_name,
+                               guild=interaction.guild,
+                               text_channel=self.text_channel,
+                               voice_channel=voice_channel,
+                               location=location,
+                               scheduler_id=interaction.user.id,
+                               description=description,
+                               usernames=self.usernames,
+                               duration=duration)
+                content = f"Scheduling started for {event_name}."
+        except Exception as e:
+            logger.error(f"[{event_name}] Failed to schedule from a right-click command: {e}")
+            await interaction.followup.send(content=f"Couldn't schedule {event_name}: {e}", ephemeral=True)
+            return
+        followup = await interaction.followup.send(content=content, silent=True, ephemeral=True)
+        await followup.delete(delay=3)
+
+
+def get_default_location_name(member: Member, guild: Guild) -> str:
+    """The voice or stage channel the member is in, or else the server's first voice channel, as a location to prefill."""
+    voice = getattr(member, "voice", None)
+    if voice is not None and voice.channel is not None and voice.channel.guild.id == guild.id:
+        return voice.channel.name
+    voice_channels = get_voice_channels(guild)
+    return voice_channels[0].name if voice_channels else ""
+
+
+async def open_context_schedule_modal(interaction: Interaction,
+                                      title: str,
+                                      usernames: Optional[str] = None,
+                                      name: str = "",
+                                      description: str = "") -> None:
+    """Opens the form of a right-click scheduling command, if it was used somewhere events can be scheduled."""
+    if interaction.guild is None or not isinstance(get_text_channel(interaction.channel), TextChannel):
+        await interaction.response.send_message(content="Events can only be scheduled in a server text channel.", ephemeral=True)
+        return
+    await interaction.response.send_modal(ContextScheduleModal(text_channel=get_text_channel(interaction.channel),
+                                                               usernames=usernames,
+                                                               name=name,
+                                                               location=get_default_location_name(interaction.user, interaction.guild),
+                                                               description=description,
+                                                               title=get_limited_text(title, 45)))
+
+
+def get_message_text(message: Message) -> str:
+    """The message's text, without the extra spaces and blank lines that Discord collapses when showing it."""
+    return "\n".join(line.strip() for line in message.content.strip().splitlines() if line.strip())
 
 
 async def respond_if_cancelled(event: Event, interaction: Interaction) -> bool:
@@ -4430,9 +5017,10 @@ class AvailabilityModal(Modal):
         logger.exception(f"[{self.event}] Error getting availability from {interaction.user.name} (AvailabilityModal): {error}")
 
 
-class AvailabilityButtons(View):
+class AvailabilityButtons(LayoutView):
     """
-    Represents the availability buttons tied to an availability message.
+    Represents the availability message's Components V2 layout, with its buttons.
+    The layout is redone around the same buttons on every update, so that they keep their state.
 
     Attributes
     ----------
@@ -4473,6 +5061,15 @@ class AvailabilityButtons(View):
         self.reuse_button = self.add_reuse_button()
         self.unsub_button = self.add_unsub_button()
         self.cancel_button = self.add_cancel_button()
+        self.render()
+
+    def render(self) -> None:
+        """Lays out the availability message as the event currently is."""
+        lay_out_message(self,
+                        content=self.event.get_availability_request_content(),
+                        embeds=self.event.get_availability_request_embeds(),
+                        button_rows=[[self.respond_button, self.full_button, self.reuse_button],
+                                     [self.unsub_button, self.cancel_button]])
 
     def add_respond_button(self) -> Button:
         """
@@ -4502,7 +5099,6 @@ class AvailabilityButtons(View):
                                                                     participant=participant,
                                                                     title=am_title))
         button.callback = respond_button_callback
-        self.add_item(button)
         return button
 
     def add_full_button(self) -> Button:
@@ -4551,14 +5147,14 @@ class AvailabilityButtons(View):
             # Participant no longer has full availability
             else:
                 logger.info(f'[{self.event}] {participant} deselected full availability')
-                participant.set_no_availability()
+                # Only today's, which is all Full Availability covers, so other days' availability stays
+                participant.clear_full_availability()
                 await self.event.update_availability_message()
             embed = get_participants_other_unanswered_events_embed(self.event, participant)
             if embed:
                 await interaction.followup.send(embed=embed,
                                                 ephemeral=True)
         button.callback = full_button_callback
-        self.add_item(button)
         return button
 
     def add_reuse_button(self) -> Button:
@@ -4615,7 +5211,6 @@ class AvailabilityButtons(View):
                 await interaction.followup.send(embed=embed,
                                                 ephemeral=True)
         button.callback = reuse_button_callback
-        self.add_item(button)
         return button
 
     def add_unsub_button(self) -> Button:
@@ -4646,7 +5241,6 @@ class AvailabilityButtons(View):
                 participant.confirm_answered(duration=self.event.duration)
             await self.event.handle_input_received(exclude=[participant])
         button.callback = unsub_button_callback
-        self.add_item(button)
         return button
 
     def add_cancel_button(self) -> Button:
@@ -4669,7 +5263,6 @@ class AvailabilityButtons(View):
             await interaction.response.send_modal(CancelModal(event=self.event,
                                                               title=title))
         button.callback = cancel_button_callback
-        self.add_item(button)
         return button
 
 
@@ -4971,9 +5564,12 @@ class JoinEventView(View):
             await self.event.update_availability_message()
 
 
-class AfterButtons(View):
+class ScheduleAgainButtons:
     """
-    Represents the buttons attached to the cancellation or event ended message.
+    The Schedule Again and Forget buttons of a finished event, shared by the classic buttons on its ended message
+    and the ones laid out with its Components V2 cancellation message.
+    Subclasses define attach_button, which puts a button on the message, and view_without_buttons,
+    what the message shows once the buttons are gone.
 
     Attributes
     ----------
@@ -5033,7 +5629,7 @@ class AfterButtons(View):
         participants = [participant for participant in participants if participant.member is not None]
         if not data["after_buttons_message_id"]:
             raise Exception("No message to attach to")
-        message = await text_channel.fetch_message(data["after_buttons_message_id"])
+        message = await fetch_event_message(guild, text_channel, data.get("thread_id"), data["after_buttons_message_id"])
         event = Event(event_id=data.get("id"),
                       name=data["name"],
                       voice_channel=voice_channel,
@@ -5044,13 +5640,22 @@ class AfterButtons(View):
                       description=data.get("description") or None,
                       participants=participants,
                       duration=timedelta(minutes=data["duration"]),
-                      multi_event=data["multi_event"])
+                      multi_event=data["multi_event"],
+                      thread_id=data.get("thread_id") if isinstance(data.get("thread_id"), int) else None)
         if "schedule_again_expires_at" in data:
             expires_at = datetime.fromisoformat(data["schedule_again_expires_at"])
         else:
             # Saved before timeouts were deadlines, the counter was decremented every UPDATE_INTERVAL seconds
             expires_at = now() + timedelta(seconds=data["schedule_again_timeout"] * UPDATE_INTERVAL)
-        after_buttons = cls(event, expires_at=expires_at)
+        cancel_message = data.get("cancel_message")
+        if isinstance(cancel_message, dict):
+            after_buttons = LayoutAfterButtons(event,
+                                               expires_at=expires_at,
+                                               content=str(cancel_message.get("content") or ""),
+                                               reason=str(cancel_message.get("reason") or ""),
+                                               canceller=str(cancel_message.get("canceller") or ""))
+        else:
+            after_buttons = AfterButtons(event, expires_at=expires_at)
         event.after_buttons = after_buttons
         try:
             after_buttons.message = await message.edit(view=after_buttons)
@@ -5113,7 +5718,7 @@ class AfterButtons(View):
                                                                      after_buttons=self,
                                                                      title="Schedule Event Again"))
         button.callback = schedule_again_button_callback
-        self.add_item(button)
+        self.attach_button(button)
         return button
 
     def add_forget_button(self):
@@ -5138,7 +5743,7 @@ class AfterButtons(View):
                                                     delete_after=3)
             await self.remove()
         button.callback = forget_button_callback
-        self.add_item(button)
+        self.attach_button(button)
         return button
 
     async def remove(self):
@@ -5149,14 +5754,63 @@ class AfterButtons(View):
         self.clear_items()
         self.stop()
         if self.message:
+            await unpin_legacy_message(self.message)
             try:
-                await self.message.unpin()
-            except Exception as e:
-                logger.error(f"[{self}] Error in AfterButtons remove while unpinning message: {e}")
-            try:
-                await self.message.edit(view=None)
+                await self.event.edit_message(self.message, view=self.view_without_buttons())
             except Exception as e:
                 logger.error(f"[{self}] Error in AfterButtons remove while editing message: {e}")
+        # The event's thread was left open for these buttons, unless it was scheduled again into it
+        if self.event not in client.events and not any(event.thread_id == self.event.thread_id for event in client.events):
+            await self.event.archive_thread()
+
+
+class AfterButtons(ScheduleAgainButtons, View):
+    """The Schedule Again and Forget buttons on an event's ended message, which stays classic to keep its event card."""
+
+    def attach_button(self, button: Button) -> None:
+        self.add_item(button)
+
+    def view_without_buttons(self) -> Optional[View]:
+        return None
+
+
+class LayoutAfterButtons(ScheduleAgainButtons, LayoutView):
+    """
+    The Schedule Again and Forget buttons laid out with an event's Components V2 cancellation message.
+    What the message says is kept, so that it can be laid out again without them, or after a restart.
+
+    Attributes
+    ----------
+    content: :class:`str`
+        The mentions above the message.
+    reason: :class:`str`
+        The reason for the cancellation.
+    canceller: :class:`str`
+        The name of the canceller.
+    """
+
+    def __init__(self, event, expires_at: Optional[datetime] = None, content: str = "", reason: str = "", canceller: str = ""):
+        self.content = content
+        self.reason = reason
+        self.canceller = canceller
+        super().__init__(event, expires_at=expires_at)
+        lay_out_message(self, content=self.content, embeds=self.get_embeds(),
+                        button_rows=[[self.schedule_again_button, self.forget_button]])
+
+    def get_embeds(self) -> list[Embed]:
+        return [self.event.get_cancel_embed(self.reason, self.canceller)]
+
+    def attach_button(self, button: Button) -> None:
+        # Placed in the layout once both buttons exist
+        pass
+
+    def view_without_buttons(self) -> Optional[View]:
+        return laid_out(self.content, self.get_embeds())
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data['cancel_message'] = {'content': self.content, 'reason': self.reason, 'canceller': self.canceller}
+        return data
 
 
 class VoiceChannelPrompt(View):
@@ -5234,6 +5888,149 @@ class VoiceChannelPrompt(View):
 def get_limited_text(text: str, length: int) -> str:
     """Shortens text to fit a length, ending it with an ellipsis if it was cut."""
     return text if len(text) <= length else f"{text[:length - 3]}..."
+
+
+# Discord's limit on the text of all of a Components V2 message's text displays together
+MAX_LAYOUT_TEXT_LENGTH: int = 4000
+
+
+def get_embed_heading(embed: Embed) -> str:
+    """An embed's title as a heading, followed by its description."""
+    lines = []
+    if embed.title:
+        lines.append(f"## {embed.title}")
+    if embed.description:
+        lines.append(embed.description)
+    return "\n".join(lines)
+
+
+def get_embed_field_texts(embed: Embed) -> list[str]:
+    """An embed's fields, each as its bold name followed by its value."""
+    blocks = []
+    for field in embed.fields:
+        lines = [f"**{field.name}**"] if field.name else []
+        # Trimmed, since a trailing line break would leave a gap before the next field
+        if field.value and field.value.strip():
+            lines.append(field.value.strip())
+        if lines:
+            blocks.append("\n".join(lines))
+    return blocks
+
+
+def get_embed_fields_text(embed: Embed) -> str:
+    """An embed's fields one after another, which the bold names set apart without blank lines between them."""
+    return "\n".join(get_embed_field_texts(embed))
+
+
+def fit_layout_texts(texts: list[str], limit: int = MAX_LAYOUT_TEXT_LENGTH) -> list[str]:
+    """Shortens the longest of a message's texts until they fit Discord's limit on their total length."""
+    texts = list(texts)
+    while (excess := sum(len(text) for text in texts) - limit) > 0:
+        longest = max(range(len(texts)), key=lambda i: len(texts[i]))
+        texts[longest] = get_limited_text(texts[longest], max(len(texts[longest]) - excess, 3))
+    return texts
+
+
+def lay_out_message(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
+                    spaced: bool = True, large_first_divider: bool = False) -> None:
+    """
+    Lays out a Components V2 message from what used to be its content and embeds, around its buttons.
+    The content, which holds its mentions, stays above a container colored like the first embed.
+    The embeds follow one another in the container, each heading beside its thumbnail, then the buttons,
+    then the embeds' footers in small text.
+
+    Arguments
+    ---------
+    spaced: :class:`bool`
+        Whether each field is its own text display, which Discord puts a small gap between, instead of the fields
+        running together. They run together anyway if spacing them would take more components than Discord allows.
+    large_first_divider: :class:`bool`
+        Whether the divider after the first embed is larger, such as below a list's title.
+    """
+    if spaced:
+        try:
+            _lay_out(view, content, embeds, button_rows, spaced=True, large_first_divider=large_first_divider)
+            return
+        except ValueError:
+            logger.info("Too many fields to space out in a message, laying them out together instead")
+    _lay_out(view, content, embeds, button_rows, spaced=False, large_first_divider=large_first_divider)
+
+
+def _lay_out(view: LayoutView, content: str, embeds: list[Embed], button_rows: list[list[Item]],
+             spaced: bool, large_first_divider: bool) -> None:
+    """Lays out the message for lay_out_message, raising ValueError if it takes more components than Discord allows."""
+    view.clear_items()
+    content = content.strip()
+    # Fitted all at once, since the limit is on their total
+    field_texts = [get_embed_field_texts(embed) for embed in embeds]
+    texts = [content]
+    for embed, fields in zip(embeds, field_texts):
+        texts += [get_embed_heading(embed)] + fields
+    footers = [embed.footer.text for embed in embeds if embed.footer.text]
+    texts.append(" · ".join(footers))
+    texts = fit_layout_texts(texts)
+    content, footer = texts[0], texts[-1]
+    if content:
+        view.add_item(TextDisplay(content))
+    container = Container(accent_color=embeds[0].color if embeds else None)
+    position = 1
+    for i, (embed, fields) in enumerate(zip(embeds, field_texts)):
+        heading = texts[position]
+        fitted_fields = [text for text in texts[position + 1:position + 1 + len(fields)] if text]
+        position += 1 + len(fields)
+        if i > 0:
+            large = large_first_divider and i == 1
+            container.add_item(Separator(spacing=SeparatorSpacing.large if large else SeparatorSpacing.small))
+        if heading and embed.thumbnail.url:
+            container.add_item(Section(TextDisplay(heading), accessory=Thumbnail(embed.thumbnail.url)))
+        elif heading:
+            container.add_item(TextDisplay(heading))
+        if spaced:
+            for text in fitted_fields:
+                container.add_item(TextDisplay(text))
+        elif fitted_fields:
+            container.add_item(TextDisplay("\n".join(fitted_fields)))
+    if button_rows:
+        container.add_item(Separator())
+        for row in button_rows:
+            container.add_item(ActionRow(*row))
+    if footer:
+        container.add_item(TextDisplay(f"-# {footer}"))
+    view.add_item(container)
+
+
+def laid_out(content: str, embeds: list[Embed], **kwargs) -> LayoutView:
+    """Lays out a Components V2 message without buttons, from what used to be its content and embeds."""
+    view = LayoutView(timeout=None)
+    lay_out_message(view, content=content, embeds=embeds, button_rows=[], **kwargs)
+    return view
+
+
+def laid_out_list(title: str, embeds: list[Embed]) -> LayoutView:
+    """
+    Lays out a Components V2 message listing embeds under a title, such as events.
+    Discord allows 40 components in a message, so the ones that don't fit are left out and counted instead.
+    """
+    shown = len(embeds)
+    while True:
+        heading = Embed(title=title, color=Color.blue())
+        if shown < len(embeds):
+            heading.description = f"Showing the first {shown} of {len(embeds)}, there are too many to show at once."
+        try:
+            # Events' fields run together, so more fit, with a larger divider below the title
+            view = LayoutView(timeout=None)
+            _lay_out(view, "", [heading] + embeds[:shown], [], spaced=False, large_first_divider=True)
+            return view
+        except ValueError:
+            if shown == 0:
+                raise
+            shown -= 1
+
+
+def is_layout_message(message: Message) -> bool:
+    """Indicates whether the message was sent with Components V2, which a message sent without can't be edited into."""
+    flags = getattr(message, "flags", None)
+    return bool(getattr(flags, "components_v2", False))
 
 
 class CopyFromEventSelect(Select):
@@ -5407,7 +6204,7 @@ async def prompt_for_participants(interaction: Interaction, include_exclude: INC
     to choose who to include or exclude.
     Returns the selected (user ids, role ids) as comma separated strings, or None if no selection was made in time.
     """
-    members = [member for member in interaction.channel.members
+    members = [member for member in get_text_channel(interaction.channel).members
                if not member.bot and member.id != interaction.user.id]
     if not members:
         return None, None
@@ -5426,6 +6223,35 @@ async def prompt_for_participants(interaction: Interaction, include_exclude: INC
 def is_this_bot(member: Member) -> bool:
     """Indicates whether the member is this bot, which never takes part in events."""
     return client.user is not None and member.id == client.user.id
+
+
+async def fetch_event_message(guild: Guild, text_channel: TextChannel, thread_id: Optional[int], message_id: int) -> Message:
+    """
+    Fetches one of an event's saved messages from its thread, or from its text channel,
+    where messages were sent before they went in the thread.
+
+    Raises
+    ------
+    NotFound:
+        If it's in neither.
+    """
+    if isinstance(thread_id, int):
+        try:
+            thread = guild.get_thread(thread_id) or await guild.fetch_channel(thread_id)
+            return await thread.fetch_message(message_id)
+        except NotFound:
+            pass
+    return await text_channel.fetch_message(message_id)
+
+
+def get_text_channel(channel):
+    """
+    Gets the text channel a command was used in, the thread's channel for commands used in a thread,
+    such as an event's thread, since events belong to text channels.
+    """
+    if isinstance(channel, Thread) and channel.parent is not None:
+        return channel.parent
+    return channel
 
 
 def can_see_channel(channel: TextChannel, member: Member) -> bool:
@@ -5452,7 +6278,7 @@ def get_participants_from_interaction(event_name: str,
     """
     return get_participants_from_channel(event_name=event_name,
                                          guild=interaction.guild,
-                                         channel=interaction.channel,
+                                         channel=get_text_channel(interaction.channel),
                                          user=interaction.user,
                                          include_exclude=include_exclude,
                                          usernames=usernames,
@@ -5681,6 +6507,8 @@ async def edit_event(event: Event,
                                 value="The new name is the same as the old name",
                                 inline=False)
             else:
+                # Renamed first, so that the edit changes nothing if the thread can't be
+                await event.rename_thread(name, required=True)
                 # Restore under the old name before renaming, then re-remove under the new name
                 for other_event in client.events:
                     if other_event is not event:
@@ -5690,6 +6518,8 @@ async def edit_event(event: Event,
                 if event.created:
                     for scheduled_event in event.scheduled_events:
                         await scheduled_event.edit(name=event.name)
+                if event.started:
+                    await event.update_voice_channel_status("Event renamed with /edit.")
                 embed.add_field(name="Name",
                                 value=f"{old_name[:20]} -> {event.get_limited_name(20)}",
                                 inline=False)
@@ -5711,6 +6541,8 @@ async def edit_event(event: Event,
                 if event.created:
                     for scheduled_event, start_time in zip(event.scheduled_events, event.current_start_times):
                         await scheduled_event.edit(entity_type=event.entity_type, **event.get_location_kwargs(start_time))
+                if event.started:
+                    await event.update_voice_channel_status("Event moved with /edit.")
                 embed.add_field(name="Location",
                                 value=f"{old_location} -> {event.location_string}",
                                 inline=False)
@@ -5903,6 +6735,7 @@ async def on_guild_remove(guild: Guild):
             logger.info(f"[{after_buttons.event}] Forgot schedule again buttons of removed guild")
     prune_users()
     announcer_lib.forget_guild(guild.id)
+    stage_notification_guilds.discard(guild.id)
 
 
 @client.event
@@ -5937,6 +6770,46 @@ async def on_scheduled_event_update(before: ScheduledEvent, after: ScheduledEven
         if any(scheduled_event.id == after.id for scheduled_event in event.scheduled_events):
             event.queue_guild_event_restore(after.id)
             return
+
+
+@client.event
+async def on_scheduled_event_user_add(guild_event: ScheduledEvent, user: User):
+    # Marking a bot event's guild event as interested joins the event, for those who can see its channels
+    for event in client.events:
+        if any(scheduled_event.id == guild_event.id for scheduled_event in event.scheduled_events):
+            event.interested_user_ids.add(user.id)
+            await event.add_interested_user(user)
+            return
+
+
+@client.event
+async def on_scheduled_event_user_remove(guild_event: ScheduledEvent, user: User):
+    # Unmarking a bot event's guild event as interested unsubscribes from the event,
+    # unless the guild event is over or being deleted, which Discord may report as everyone's interest going
+    if not is_open_guild_event(guild_event):
+        return
+    for event in client.events:
+        if guild_event.id in event.bot_deleted_guild_event_ids:
+            return
+        if any(scheduled_event.id == guild_event.id for scheduled_event in event.scheduled_events):
+            await event.unsubscribe_uninterested_user(user, guild_event.id)
+            return
+
+
+@client.event
+async def on_raw_thread_delete(payload):
+    # A deleted event thread takes the event's messages with it, so they're sent again in a new thread
+    for event in client.events:
+        if event.thread_id == payload.thread_id:
+            logger.info(f"[{event}] Its thread was deleted")
+            event.forget_messages_in(payload.thread_id)
+            event.thread_id = None
+            await event.update_messages()
+            break
+    for after_buttons in client.schedule_again_events.copy():
+        if after_buttons.message is not None and after_buttons.message.channel.id == payload.thread_id:
+            client.schedule_again_events.remove(after_buttons)
+            logger.info(f"[{after_buttons.event}] Forgot schedule again buttons of deleted thread")
 
 
 @client.event
@@ -5983,22 +6856,26 @@ async def on_message(message: Message):
 @app_commands.describe(start_time='Start time (in Eastern Time or ISO format) for the event.')
 @app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url='URL to an image for the event.')
-@app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
+@app_commands.describe(include_exclude='Just you, for others to join with Interested, or choose users or roles to include/exclude.')
 @app_commands.describe(duration=f'Event duration in minutes ({DEFAULT_EVENT_DURATION} minutes default).')
+@app_commands.choices(include_exclude=PARTICIPANT_CHOICES)
 async def create_command(interaction: Interaction,
                          event_name: EventName,
                          location: Location,
                          start_time: str,
                          description: Optional[Description] = None,
                          image_url: Optional[str] = None,
-                         include_exclude: Optional[INCLUDE_EXCLUDE] = None,
+                         include_exclude: Optional[str] = None,
                          duration: Optional[CreateDuration] = DEFAULT_EVENT_DURATION):
     await interaction.response.defer(ephemeral=True)
     logger.info(f"[{event_name}] Received event creation request from {interaction.user.name}")
     try:
         voice_channel, location = resolve_location(interaction.guild, location)
         users, roles = None, None
-        if include_exclude:
+        if include_exclude == JUST_ME:
+            # Including no one leaves just the user
+            include_exclude, users = INCLUDE, ""
+        elif include_exclude:
             selection = await prompt_for_participants(interaction, include_exclude)
             if selection is None:
                 await interaction.followup.send(content=f"No users or roles were chosen in time, so {event_name} wasn't created.",
@@ -6012,7 +6889,7 @@ async def create_command(interaction: Interaction,
                                                          roles=roles)
         await create(event_name=event_name,
                      guild=interaction.guild,
-                     text_channel=interaction.channel,
+                     text_channel=get_text_channel(interaction.channel),
                      voice_channel=voice_channel,
                      location=location,
                      start_time=start_time,
@@ -6049,7 +6926,8 @@ async def create(event_name: str,
                  roles: Optional[str] or Optional[list[str]] = None,
                  duration: Optional[int] = DEFAULT_EVENT_DURATION,
                  multi_event: Optional[bool] = False,
-                 location: Optional[str] = None):
+                 location: Optional[str] = None,
+                 thread_id: Optional[int] = None):
     """
     Creates an event with a specified start time.
 
@@ -6089,6 +6967,8 @@ async def create(event_name: str,
         Default: False
     location: :class:`Optional[str]`
         An external location (e.g. a physical address) to use instead of a voice channel.
+    thread_id: :class:`Optional[int]`
+        A thread to send the event's messages in, such as the one of the event it's scheduled again from.
 
     Returns
     -------
@@ -6189,7 +7069,8 @@ async def create(event_name: str,
                   image_url=image_url,
                   description=description,
                   duration=duration,
-                  start_times=start_times)
+                  start_times=start_times,
+                  thread_id=thread_id)
     await event.make_scheduled_events()
     availability_states = get_availability_states()
     client.events.append(event)
@@ -6205,16 +7086,17 @@ async def create(event_name: str,
 @app_commands.describe(location='Voice channel for the event, or type a location such as an address.')
 @app_commands.describe(description='Description for the Discord event.')
 @app_commands.describe(image_url="URL to an image for the event.")
-@app_commands.describe(include_exclude='Choose users or roles to include/exclude from a dropdown.')
+@app_commands.describe(include_exclude='Just you, for others to join with Interested, or choose users or roles to include/exclude.')
 @app_commands.describe(duration='Event duration in minutes (0 minutes default, duration calculated based on participant availability).')
 @app_commands.describe(multi_event='Create an event on each date that everyone is available.')
 @app_commands.describe(timeout=f'Number of days that the event should wait for responses ({DEFAULT_EVENT_TIMEOUT_DAYS} days default).')
+@app_commands.choices(include_exclude=PARTICIPANT_CHOICES)
 async def schedule_command(interaction: Interaction,
                            event_name: EventName,
                            location: Location,
                            description: Optional[Description] = None,
                            image_url: Optional[str] = None,
-                           include_exclude: Optional[INCLUDE_EXCLUDE] = None,
+                           include_exclude: Optional[str] = None,
                            duration: Optional[Duration] = 0,
                            multi_event: Optional[bool] = False,
                            timeout: Optional[TimeoutDays] = DEFAULT_EVENT_TIMEOUT_DAYS):
@@ -6223,7 +7105,10 @@ async def schedule_command(interaction: Interaction,
     try:
         voice_channel, location = resolve_location(interaction.guild, location)
         users, roles = None, None
-        if include_exclude:
+        if include_exclude == JUST_ME:
+            # Including no one leaves just the user
+            include_exclude, users = INCLUDE, ""
+        elif include_exclude:
             selection = await prompt_for_participants(interaction, include_exclude)
             if selection is None:
                 await interaction.followup.send(content=f"No users or roles were chosen in time, so scheduling wasn't started for {event_name}.",
@@ -6232,7 +7117,7 @@ async def schedule_command(interaction: Interaction,
             users, roles = selection
         await schedule(event_name=event_name,
                        guild=interaction.guild,
-                       text_channel=interaction.channel,
+                       text_channel=get_text_channel(interaction.channel),
                        voice_channel=voice_channel,
                        location=location,
                        scheduler_id=interaction.user.id,
@@ -6270,7 +7155,8 @@ async def schedule(event_name: str,
                    duration: Optional[int] = 0,
                    multi_event: Optional[bool] = False,
                    timeout_days: Optional[int] = DEFAULT_EVENT_TIMEOUT_DAYS,
-                   location: Optional[str] = None):
+                   location: Optional[str] = None,
+                   thread_id: Optional[int] = None):
     """
     Starts the scheduling of an event.
 
@@ -6311,6 +7197,8 @@ async def schedule(event_name: str,
         Default: DEFAULT_EVENT_TIMEOUT_DAYS
     location: :class:`Optional[str]`
         An external location (e.g. a physical address) to use instead of a voice channel.
+    thread_id: :class:`Optional[int]`
+        A thread to send the event's messages in, such as the one of the event it's scheduled again from.
 
     Returns
     -------
@@ -6361,7 +7249,8 @@ async def schedule(event_name: str,
                   description=description,
                   duration=duration,
                   multi_event=multi_event,
-                  timeout_at=timeout_at)
+                  timeout_at=timeout_at,
+                  thread_id=thread_id)
     availability_states = get_availability_states()
     client.events.append(event)
 
@@ -6393,7 +7282,7 @@ async def edit_command(interaction: Interaction,
         await interaction.response.send_message(content=f"Error editing event: {e}", ephemeral=True)
         return
     # Only the events of the channel it's used in
-    events = [event for event in client.events if event.text_channel == interaction.channel]
+    events = [event for event in client.events if event.text_channel == get_text_channel(interaction.channel)]
     if not events:
         await interaction.response.send_message(content="**No events were found in this channel.**",
                                                 ephemeral=True)
@@ -6452,6 +7341,24 @@ async def edit_command(interaction: Interaction,
 edit_command.autocomplete('location')(location_autocomplete)
 
 
+async def unpin_legacy_message(message: Message) -> None:
+    """Unpins a message that an older version of the bot pinned, since events now have discussion threads instead."""
+    if not getattr(message, "pinned", False):
+        return
+    try:
+        await message.unpin()
+    except Exception as e:
+        logger.warning(f"Failed to unpin message {message.id}: {e}")
+
+
+def is_open_guild_event(guild_event: ScheduledEvent) -> bool:
+    """
+    Indicates whether a guild event is scheduled or happening, rather than over.
+    The bot ends its guild events rather than deleting them, and the guild's copies of ended ones may linger.
+    """
+    return guild_event.status in (EventStatus.scheduled, EventStatus.active)
+
+
 def get_managed_guild_event_ids() -> set[int]:
     """The IDs of the guild events that the bot's events manage."""
     return {scheduled_event.id for event in client.events for scheduled_event in event.scheduled_events}
@@ -6470,7 +7377,8 @@ async def attach_autocomplete(interaction: Interaction, current: str) -> list[ap
     current = current.strip().casefold()
     managed_ids = get_managed_guild_event_ids()
     guild_events = sorted((guild_event for guild_event in interaction.guild.scheduled_events
-                           if guild_event.id not in managed_ids and current in guild_event.name.casefold()),
+                           if is_open_guild_event(guild_event)
+                           and guild_event.id not in managed_ids and current in guild_event.name.casefold()),
                           key=lambda guild_event: guild_event.start_time)
     return [app_commands.Choice(name=get_guild_event_label(guild_event), value=str(guild_event.id))
             for guild_event in guild_events[:25]]
@@ -6517,7 +7425,7 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
                       voice_channel=voice_channel,
                       location=location,
                       guild=guild,
-                      text_channel=interaction.channel,
+                      text_channel=get_text_channel(interaction.channel),
                       image_url=guild_event.cover_image.url if guild_event.cover_image is not None else None,
                       description=getattr(guild_event, "description", None),
                       scheduler=scheduler,
@@ -6527,7 +7435,11 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
         client.events.append(event)
     else:
         event.created = True
-        event.text_channel = interaction.channel
+        # Its thread belongs to the old channel, so a new one is started in this one
+        if event.text_channel.id != get_text_channel(interaction.channel).id:
+            await event.archive_thread()
+            event.thread_id = None
+        event.text_channel = get_text_channel(interaction.channel)
 
     # Keep start_times index-aligned with scheduled_events. Start times past the guild events
     # haven't been created yet, and are dropped if one of the attached guild events is at that time.
@@ -6535,7 +7447,8 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
     linked = list(zip(event.start_times, event.scheduled_events))
     pending_times = event.start_times[len(event.scheduled_events):]
     new_guild_events = [it_guild_event for it_guild_event in guild.scheduled_events
-                        if it_guild_event.id not in managed_ids
+                        if is_open_guild_event(it_guild_event)
+                        and it_guild_event.id not in managed_ids
                         and it_guild_event.name == guild_event.name
                         and get_location_key(*get_guild_event_location(it_guild_event)) == location_key]
     for new_guild_event in new_guild_events:
@@ -6548,6 +7461,8 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
     event.start_times = linked_times + [start_time for start_time in pending_times if start_time not in linked_times]
     event.scheduled_events = [scheduled_event for _, scheduled_event in linked]
     logger.info(f"[{event}] {interaction.user.name} attached {len(new_guild_events)} guild event(s)")
+    # People already interested in the attached guild events
+    await event.add_interested_users()
 
     availability_states = get_availability_states()
     remove_times_from_availabilities_for_events()
@@ -6562,7 +7477,7 @@ async def attach_guild_event(interaction: Interaction, guild_event: ScheduledEve
 async def attach_command(interaction: Interaction, event: str):
     logger.info(f'Received attach command request from {interaction.user.name}')
     guild_event = interaction.guild.get_scheduled_event(int(event)) if event.isdigit() else None
-    if guild_event is None:
+    if guild_event is None or not is_open_guild_event(guild_event):
         await interaction.response.send_message(content="**Pick an event from the suggestions.**", ephemeral=True)
         return
     if guild_event.id in get_managed_guild_event_ids():
@@ -6578,21 +7493,54 @@ async def attach_command(interaction: Interaction, event: str):
     await interaction.delete_original_response()
 
 
+@client.tree.context_menu(name='Schedule with...')
+@app_commands.guild_only()
+async def schedule_with_context_menu(interaction: Interaction, member: Member):
+    if is_this_bot(member):
+        await interaction.response.send_message(content="The bot can't take part in events.", ephemeral=True)
+        return
+    text_channel = get_text_channel(interaction.channel)
+    if isinstance(text_channel, TextChannel) and not can_see_channel(text_channel, member):
+        await interaction.response.send_message(content=f"{member.display_name} can't see this channel, so they can't be invited here.",
+                                                ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule with... for {member.name}")
+    # Only them and the scheduler, who is always invited, so no one else when it's themselves
+    usernames = "" if member.id == interaction.user.id else str(member.id)
+    await open_context_schedule_modal(interaction, title=f"Schedule with {member.display_name}", usernames=usernames)
+
+
+@client.tree.context_menu(name='Schedule as Event Name')
+@app_commands.guild_only()
+async def schedule_as_name_context_menu(interaction: Interaction, message: Message):
+    text = get_message_text(message)
+    if not text:
+        await interaction.response.send_message(content="That message has no text to name an event with.", ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule as Event Name")
+    # A name is one line
+    await open_context_schedule_modal(interaction, title="Schedule Event", name=" ".join(text.splitlines()))
+
+
+@client.tree.context_menu(name='Schedule as Event Description')
+@app_commands.guild_only()
+async def schedule_as_description_context_menu(interaction: Interaction, message: Message):
+    text = get_message_text(message)
+    if not text:
+        await interaction.response.send_message(content="That message has no text to describe an event with.", ephemeral=True)
+        return
+    logger.info(f"{interaction.user.name} opened Schedule as Event Description")
+    await open_context_schedule_modal(interaction, title="Schedule Event", description=text)
+
+
 @client.tree.command(name='listevents', description='List all events in this server.')
 async def listevents_command(interaction: Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
-    foundEvents = False
-    content = ""
-    embeds = [Embed(title=f"All events in {interaction.guild.name}", color=Color.blue())]
-    for event in client.events:
-        # Events in channels the user can't see aren't listed
-        if event.guild == interaction.guild and can_see_channel(event.text_channel, interaction.user):
-            foundEvents = True
-            embed = event.get_general_embed()
-            embed.color = Color.dark_green()
-            embeds.append(embed)
-    if foundEvents:
-        await interaction.followup.send(embeds=embeds, ephemeral=True)
+    # Events in channels the user can't see aren't listed
+    embeds = [event.get_general_embed(listed=True) for event in client.events
+              if event.guild == interaction.guild and can_see_channel(event.text_channel, interaction.user)]
+    if embeds:
+        await interaction.followup.send(view=laid_out_list(f"All events in {interaction.guild.name}", embeds), ephemeral=True)
     else:
         content = "**No events found for this server.**"
         await interaction.followup.send(content=content, ephemeral=True)
@@ -6601,17 +7549,10 @@ async def listevents_command(interaction: Interaction):
 @client.tree.command(name='listmyevents', description='List all events that you are in.')
 async def listmyevents_command(interaction: Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
-    foundEvents = False
-    content = ""
-    embeds = [Embed(title="All events you are in", color=Color.blue())]
-    for event in client.events:
-        if interaction.user.id in [p.member.id for p in event.participants]:
-            foundEvents = True
-            embed = event.get_general_embed()
-            embed.color = Color.dark_green()
-            embeds.append(embed)
-    if foundEvents:
-        await interaction.followup.send(embeds=embeds, ephemeral=True)
+    embeds = [event.get_general_embed(listed=True) for event in client.events
+              if interaction.user.id in [p.member.id for p in event.participants]]
+    if embeds:
+        await interaction.followup.send(view=laid_out_list("All events you are in", embeds), ephemeral=True)
     else:
         content = "**You are not in any events.**"
         await interaction.followup.send(content=content, ephemeral=True)
@@ -6622,13 +7563,12 @@ async def availability_command(interaction: Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     events = []
     for event in client.events:
-        if event.text_channel is interaction.channel:
+        if event.text_channel is get_text_channel(interaction.channel):
             events.append(event)
     if len(events) == 0:
         await interaction.followup.send(content="**No events were found using this text channel.**", ephemeral=True)
     elif len(events) == 1:
-        embed = events[0].get_availability_embed()
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(view=laid_out("", [events[0].get_availability_embed()]), ephemeral=True)
     else:
         options = [SelectOption(label=event.get_limited_name(25), value=event.get_limited_name(25)) for event in events]
         select = Select(placeholder="Select an event", options=options)
@@ -6637,8 +7577,7 @@ async def availability_command(interaction: Interaction):
             await interaction.response.defer(ephemeral=True, thinking=True)
             for event in events:
                 if event.get_limited_name(25) == select.values[0]:
-                    embed = event.get_availability_embed()
-                    await interaction.followup.send(embed=embed)
+                    await interaction.followup.send(view=laid_out("", [event.get_availability_embed()]))
                     return
 
         select.callback = select_callback
@@ -6692,9 +7631,9 @@ async def tts_command(interaction: Interaction, engine: str, scope: str = TTS_SC
     name = interaction.user.display_name
     if scope == TTS_SCOPE_CHANNEL:
         if engine == TTS_SERVER_ENGINE:
-            announcer_lib.set_channel_engine(interaction.guild.id, interaction.channel.id, None)
+            announcer_lib.set_channel_engine(interaction.guild.id, get_text_channel(interaction.channel).id, None)
             logger.info(f"[{interaction.guild.name}] {interaction.user.name} set the text-to-speech engine of "
-                        f"#{interaction.channel.name} back to the server's")
+                        f"#{get_text_channel(interaction.channel).name} back to the server's")
             label = announcer_lib.get_engine_label(announcer_lib.get_engine(interaction.guild.id))
             await interaction.response.send_message(content=f"**{name}** set voice announcements of events made in this channel "
                                                     f"back to the server's voice, **{label}**.")
@@ -6712,9 +7651,9 @@ async def tts_command(interaction: Interaction, engine: str, scope: str = TTS_SC
                                                 ephemeral=True)
         return
     if scope == TTS_SCOPE_CHANNEL:
-        announcer_lib.set_channel_engine(interaction.guild.id, interaction.channel.id, engine)
+        announcer_lib.set_channel_engine(interaction.guild.id, get_text_channel(interaction.channel).id, engine)
         logger.info(f"[{interaction.guild.name}] {interaction.user.name} set the text-to-speech engine of "
-                    f"#{interaction.channel.name} to {engine}")
+                    f"#{get_text_channel(interaction.channel).name} to {engine}")
     else:
         announcer_lib.set_engine(interaction.guild.id, engine)
         logger.info(f"[{interaction.guild.name}] {interaction.user.name} set the text-to-speech engine to {engine}")
@@ -6725,11 +7664,35 @@ async def tts_command(interaction: Interaction, engine: str, scope: str = TTS_SC
     await interaction.response.send_message(content=content)
 
 
+@client.tree.command(name='stagenotify', description='Set whether opening a stage for an event notifies the server.')
+# Discord hides it from members without Manage Server, unless a server's admins allow others under Integrations
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+@app_commands.describe(notify="Whether the server's members are notified when the bot opens a stage for an event.")
+async def stagenotify_command(interaction: Interaction, notify: bool):
+    if interaction.guild is None:
+        await interaction.response.send_message(content="Stage notifications can only be set in a server.", ephemeral=True)
+        return
+    name = interaction.user.display_name
+    if notify:
+        stage_notification_guilds.add(interaction.guild.id)
+        content = f"**{name}** turned on notifying the server's members when the bot opens a stage for an event."
+        # Only a hint, since a stage channel's own permissions can differ from the server's
+        if not interaction.guild.me.guild_permissions.mention_everyone:
+            content += ("\nThe bot needs the **Mention @everyone, @here, and All Roles** permission to notify them."
+                        " Until it has it, stages open without notifying.")
+    else:
+        stage_notification_guilds.discard(interaction.guild.id)
+        content = f"**{name}** turned off notifying the server's members when the bot opens a stage for an event."
+    logger.info(f"[{interaction.guild.name}] {interaction.user.name} turned stage notifications {'on' if notify else 'off'}")
+    await interaction.response.send_message(content=content)
+
+
 @client.tree.command(name='help', description='Show helpful information.')
 @app_commands.describe(topic='What to show help for. Leave blank for an overview of the bot and its topics.')
 @app_commands.choices(topic=[app_commands.Choice(name=embed.title, value=key) for key, embed in HELP_TOPICS.items()])
 async def help_command(interaction: Interaction, topic: Optional[str] = None):
-    await interaction.response.send_message(embed=HELP_TOPICS.get(topic, HELP_TOPICS["overview"]), ephemeral=True)
+    await interaction.response.send_message(view=laid_out("", [HELP_TOPICS.get(topic, HELP_TOPICS["overview"])]), ephemeral=True)
 
 
 def first_start_time(event):
@@ -6831,6 +7794,14 @@ def remove_times_from_availabilities_for_events() -> None:
 
 @tasks.loop(seconds=UPDATE_INTERVAL)
 async def update():
+    async with update_lock:
+        # Shutting down while this pass waited, the messages are already disabled
+        if client.is_closed():
+            return
+        await update_once()
+
+
+async def update_once():
     for event in client.events.copy():
         # This looks silly, but it may prevent bugs
         # such as the Forget button being pressed

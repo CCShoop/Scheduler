@@ -51,7 +51,7 @@ def _import_scheduler():
 scheduler = _import_scheduler()
 
 from libs.participant import Participant  # noqa: E402
-from fakes import FakeGuild, FakeTextChannel, make_member, next_id, noop  # noqa: E402
+from fakes import FakeGuild, FakeTextChannel, FakeVoiceChannel, make_member, next_id, noop  # noqa: E402
 
 
 @pytest.fixture
@@ -72,7 +72,9 @@ def sched(monkeypatch):
     scheduler.participant_lib.users.clear()
     scheduler.announcer_lib.guild_engines.clear()
     scheduler.announcer_lib.channel_engines.clear()
+    scheduler.stage_notification_guilds.clear()
     yield scheduler
+    scheduler.stage_notification_guilds.clear()
     scheduler.client.events.clear()
     scheduler.client.schedule_again_events.clear()
     scheduler.participant_lib.users.clear()
@@ -98,8 +100,8 @@ def env(sched, monkeypatch):
     monkeypatch.setattr(sched.Event, "delete_availability_message", noop)
 
     guild = FakeGuild()
-    text_channel = FakeTextChannel()
-    voice_channel = SimpleNamespace(id=2, name="General", members=[], mention="<#2>")
+    text_channel = FakeTextChannel(guild=guild)
+    voice_channel = FakeVoiceChannel()
     guild.channels = {text_channel.id: text_channel, voice_channel.id: voice_channel}
     guild.voice_channels = [voice_channel]
 
@@ -154,3 +156,10 @@ def eastern(monkeypatch):
     yield
     monkeypatch.undo()
     time.tzset()
+
+
+@pytest.fixture(autouse=True)
+def no_local_piper_voices(monkeypatch):
+    """Ignores the piper voices a local .env points to, which CI doesn't have, so tests see the same voices everywhere."""
+    for variable in ("PIPER_MODEL_EN", "PIPER_MODEL_JP"):
+        monkeypatch.delenv(variable, raising=False)

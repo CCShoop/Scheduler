@@ -272,6 +272,35 @@ class TestAvailabilityEditing:
         assert blocks(participant) == [(at(2, 8), at(2, 10))]
         assert not participant.full_availability_flag
 
+    def test_clear_full_availability_keeps_other_days(self):
+        participant = make_participant(availability=[TimeBlock(at(2, 8), at(2, 10))])
+        participant.set_full_availability()
+        participant.clear_full_availability()
+        assert blocks(participant) == [(at(2, 8), at(2, 10))]
+        assert not participant.full_availability_flag
+        assert participant.answered
+
+    def test_clear_full_availability_keeps_times_past_the_cutoff(self, monkeypatch):
+        import libs.participant as participant_lib
+        # Full Availability extends to 2 AM, so tomorrow's early hours up to it go too
+        monkeypatch.setattr(participant_lib, "get_cutoff", lambda user_id: 2)
+        participant = make_participant(availability=[TimeBlock(at(0, 9), at(1, 6))], full_availability_flag=True)
+        participant.clear_full_availability()
+        assert blocks(participant) == [(at(1, 2), at(1, 6))]
+
+    def test_clear_full_availability_with_the_default_cutoff_keeps_tomorrow(self):
+        participant = make_participant(availability=[TimeBlock(at(0, 9), at(0, 17)), TimeBlock(at(1, 1), at(1, 6))],
+                                       full_availability_flag=True)
+        participant.clear_full_availability()
+        assert blocks(participant) == [(at(1, 1), at(1, 6))]
+
+    def test_clear_full_availability_leaving_nothing_is_unanswered(self):
+        participant = make_participant()
+        participant.set_full_availability()
+        participant.clear_full_availability()
+        assert participant.availability == []
+        assert not participant.answered and not participant.full_availability_flag
+
     def test_bot_has_always_answered(self):
         participant = make_participant(bot=True)
         assert participant.answered

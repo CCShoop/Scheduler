@@ -33,6 +33,9 @@ A Discord bot that finds a time that works for everyone and turns it into a Disc
    - Read Message History
    - Create Events and Manage Events
    - Connect and Speak, for [voice announcements](#voice-announcements)
+   - Set Voice Channel Status, to show a running event's name on its [voice channel](#locations)
+   - Create Public Threads, for each event's [thread](#using-the-bot)
+   - Mention @everyone, @here, and All Roles, only if you'll turn on [`/stagenotify`](#other-commands)
 5. Open the generated URL and add the bot to your server.
 
 ### 2. Install the dependencies
@@ -107,6 +110,10 @@ To stop the bot, press `Ctrl+C` or send it `SIGTERM`. Before it exits, it saves 
 
 Run all commands in a server text channel. The bot posts event messages in the channel where you run the command.
 
+Each event gets its own thread in that channel, named after the event as **Event: {name}** so it's clear which threads are the bot's, and the bot posts all of the event's messages there: the availability request, the event and its reminder, and cancellations. The channel only shows that the thread was started, so each event's conversation stays in one place, and mentions in the thread still notify people. The thread lasts the whole event, through rescheduling and every date of a multi-event. Commands used in the thread work as they do in the channel. Renaming the event with `/edit` renames the thread too; if the thread can't be renamed, the edit isn't made and you're told why. Discord only allows a thread to be renamed twice every 10 minutes, so a second rename soon after another may have to wait.
+
+Once the event is over, whether it ended or was cancelled, the bot archives the thread; if it can still be scheduled again, the thread is archived when the **Schedule Again** buttons go away. Scheduling again keeps using the same thread, renamed if you changed the event's name. Posting in an archived thread reopens it, and so does the bot when it needs to update a message there. If the thread is deleted, the bot starts a new one and posts the event's messages again. Starting the thread needs the bot to have the **Create Public Threads** permission in the channel; without it, the bot posts in the channel itself. The bot doesn't pin its messages, and unpins ones that older versions pinned when it's done with them.
+
 ### `/schedule`: find a time that works for everyone
 
 This is the main command. The bot posts an availability message in the channel and mentions every participant. Each participant enters when they're free. Within about a minute of the last person answering, the bot creates the event at the earliest time when everyone is available, starting right away if everyone is free then. If no time works, it cancels scheduling.
@@ -117,7 +124,7 @@ This is the main command. The bot posts an availability message in the channel a
 | `location`        | Yes | Where the event takes place. The voice and stage channels appear as suggestions, so press Enter to pick the first one. Or type any other location, such as an address, up to 100 characters. See [Locations](#locations). |
 | `description`     | No  | A description for the Discord event, up to 1000 characters. Discord shows it on the event's card. Left out if blank. |
 | `image_url`       | No  | An image for the Discord event and the bot's messages. |
-| `include_exclude` | No  | Sends you dropdowns of the text channel's members and their roles to add (`INCLUDE`) or leave out (`EXCLUDE`). Choose from either one. |
+| `include_exclude` | No  | **Just Me** makes the event with only you; anyone in the channel can join by clicking **Interested** on the Discord event. **Include User(s)** or **Exclude User(s)** sends you dropdowns of the text channel's members and their roles to add or leave out. Choose from either one. |
 | `duration`        | No  | The length in minutes, up to 1440 (24 hours). The default, `0`, sets the length to however long everyone is available. |
 | `multi_event`     | No  | Creates one event on each day everyone is available, instead of a single event. |
 | `timeout`         | No  | The number of days to wait for responses before giving up, from 1 to 30. The default is 7. |
@@ -128,7 +135,7 @@ This is the main command. The bot posts an availability message in the channel a
 
 ```
 /schedule event_name:Game Night location:General
-/schedule event_name:Movie location:Theater include_exclude:EXCLUDE
+/schedule event_name:Movie location:Theater include_exclude:Exclude User(s)
 /schedule event_name:Board Games location:123 Main St
 ```
 
@@ -136,7 +143,7 @@ This is the main command. The bot posts an availability message in the channel a
 
 The `location` option suggests the server's voice channels (🔊) and stage channels (🎙️) as you type. Picking one, or typing a channel's exact name, puts the event in that channel. Anything else becomes an external location, and the Discord event is created as a "somewhere else" event.
 
-Stage channels work like voice channels below. When the event starts, the bot opens the stage with the event's name as its topic, and closes it when the event ends. If the stage is already live, or the bot can't open it, the event starts without opening the stage. Opening and closing stages requires the bot to be a stage moderator in that channel.
+Stage channels work like voice channels below. When the event starts, the bot opens the stage with the event's name as its topic, and closes it when the event ends. If the stage is already live, or the bot can't open it, the event starts without opening the stage. Opening and closing stages requires the bot to be a stage moderator in that channel. To have Discord notify the server's members when the bot opens a stage, turn it on with `/stagenotify`; that also needs the bot to have the **Mention @everyone, @here, and All Roles** permission in the stage channel, and without it stages open without notifying.
 
 The location changes how the event starts and ends:
 
@@ -145,6 +152,8 @@ The location changes how the event starts and ends:
 | **Starts** | When every participant is in the voice channel, from 15 minutes before the start time | At the start time |
 | **Ends** | When everyone has left the voice channel, or when at least half of 4 or more attendees (or all but 5 of more than 10) have been gone for over 5 minutes | When its duration has passed |
 | **Start Event button** | You must be in the voice channel | Any participant can press it |
+
+While an event is running in a voice channel, the bot sets the channel's status to the event's name, so the channel list shows what's happening there. It updates the status if the event is renamed or moved to another voice channel with `/edit`, and clears it when the event ends or is cancelled. A status someone else sets while the event runs is cleared too. This needs the bot to have the **Set Voice Channel Status** permission in the channel; without it, events run without a status.
 
 Events in the same voice or stage channel can't overlap. Events at the same typed location can, such as separate groups at a range.
 
@@ -157,17 +166,30 @@ Use this command when you already know the time. It takes the same options as `/
 | `start_time` | Yes | A time such as `2200`, or a full ISO date and time such as `2026-10-04T22:00`. |
 | `duration`   | No  | The length in minutes, from 1 to 1440 (24 hours). The default is 30. |
 
+### Right-click commands
+
+You can also start an event from the **Apps** menu you get by right-clicking (or long-pressing, on mobile) in a server text channel:
+
+| Command | Right-click | What it does |
+|---------|-------------|--------------|
+| **Schedule with...** | A member | Invites only you and that member. They need to be able to see the channel. |
+| **Schedule as Event Name** | A message | Uses the message's text, on one line, as the event's name, and invites everyone who can see the channel. |
+| **Schedule as Event Description** | A message | Uses the message's text as the event's description, and invites everyone who can see the channel. |
+
+Each opens a form with the event's **Name**, **Description**, **Location**, **Duration** and **Start Time**, filled in from what you right-clicked. **Location** starts as the voice channel you're in, or the server's first voice channel; type a voice or stage channel's name, or any other place, as with the `location` option. Leave **Start Time** blank to collect availability, as with `/schedule`, or enter one to create the event at that time, as with `/create`. A blank or `0` **Duration** is worked out from everyone's availability, or is 30 minutes when you enter a start time. Text longer than a field allows is cut short.
+
 ### Other commands
 
 | Command         | What it does |
 |-----------------|--------------|
 | `/edit`         | Change an event in the current channel. You can change its name, location, description, image, duration, multi-event setting, or timeout. Enter `none` as the description to remove it. If the channel has more than one event, pick one from a dropdown. A created event's duration can be lengthened up to the end of its participants' common availability, the start of another event they're in, and the start of the next event in the same voice channel, and the bot tells you if it was cut short. Only the event's participants can edit it; anyone else who can see its channel is offered to join it first. The bot manages its Discord events, so changes made to them in Discord (other than starting, ending, or cancelling) are undone and deleted ones are recreated; use `/edit` instead. |
-| `/attach`       | Have the bot manage a Discord event that was created outside the bot. The `event` option suggests the server's events the bot isn't managing yet. Other events with the same name and location are added as more occurrences of it. If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant. |
+| `/attach`       | Have the bot manage a Discord event that was created outside the bot. The `event` option suggests the server's events the bot isn't managing yet. Other events with the same name and location are added as more occurrences of it. If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant. Anyone already marked [Interested](#interested) in the attached Discord events who can see the channel joins too. |
 | `/availability` | Show everyone's availability for an event in the current channel. |
 | `/listevents`   | List every event the bot is managing in this server, in channels you can see. |
 | `/listmyevents` | List every event you're a participant in. |
 | `/cutoff`       | Set how many hours past midnight your **Full Availability** extends to, from -6 to 23. Negative numbers end it before midnight to match an earlier bedtime, so `-2` means 10 PM. The default is 0, which means midnight. Hours are counted from midnight Eastern Time, the bot's timezone, because Discord doesn't tell bots what timezone you're in. If you live somewhere else, add your offset from Eastern Time so it ends at your midnight: `1` for Central, `2` for Mountain, `3` for Pacific, or `-1` for Atlantic. Leave the number blank to go back to the default. The setting is yours alone and applies in every server. It's deleted if you no longer share a server with the bot. |
 | `/tts`          | Choose the text-to-speech engine for this server's [voice announcements](#voice-announcements): `espeak-ng`, `piper-en`, `piper-jp`, or `none` to turn them off. The piper options show their voice's language. Set `scope` to **This channel** to give events made in the current text channel their own voice, or turn them off, without changing the server's voice; pick **server's voice** with that scope to go back to the server's. It needs the **Manage Server** permission, unless the server's admins allow other roles or members under **Server Settings → Integrations**. The bot posts who changed it in the channel. |
+| `/stagenotify`  | Turn on or off Discord notifying the server's members when the bot opens a [stage](#locations) for an event. It's off until someone turns it on. Notifying also needs the bot to have the **Mention @everyone, @here, and All Roles** permission in the stage channel; without it, stages open without notifying, and the bot says so when it's turned on. It needs the **Manage Server** permission, unless the server's admins allow other roles or members under **Server Settings → Integrations**. The bot posts who changed it in the channel. |
 | `/help`         | Show the built-in help. Pick a `topic` to read about scheduling, locations, other commands, the availability buttons, entering availability, managing events, or voice announcements. Leave it blank for an overview. |
 
 ### Voice announcements
@@ -195,7 +217,7 @@ The availability message has these buttons:
 | Button | What it does |
 |--------|--------------|
 | **Enter Availability** | Opens a form for entering when you're free. |
-| **Full Availability (Today)** | Marks you as available from now until midnight Eastern Time, or the time you set with `/cutoff`. Discord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time. Use `/cutoff` to move it to your midnight. If that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead. If someone else enters availability later than that, yours is extended to match. |
+| **Full Availability (Today)** | Marks you as available from now until midnight Eastern Time, or the time you set with `/cutoff`. Discord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time. Use `/cutoff` to move it to your midnight. If that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead. If someone else enters availability later than that, yours is extended to match. Pressing it again takes it back, clearing only today's availability; times you entered for other days stay. |
 | **Copy From Other Event** | Copies your availability from another event you're in. If you're in more than one, choose which event to copy from. |
 | **Unsubscribe / Resubscribe** | Stops the bot from mentioning you. You're still a participant. Press it again to resubscribe. Your status shows in the availability message. |
 | **Cancel Scheduling** | Cancels the event, with an optional reason. |
@@ -229,7 +251,7 @@ If you're in several events, time taken up by a created event is automatically r
 
 ## Managing a scheduled event
 
-After the event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card with its name, time, location, description and image, and an **Interested** button. The bot's 15-minute reminder links it too. When the event is rescheduled, the link changes to the new Discord event. The message also has these buttons:
+After the event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card with its name, time, location, description and image, and an **Interested** button. The bot's 15-minute reminder links it too. When the event is rescheduled, the link changes to the new Discord event. When it ends, the bot ends the Discord event rather than deleting it, so the message keeps the card, which then shows the event as ended. The message also has these buttons:
 
 | Button | What it does |
 |--------|--------------|
@@ -242,6 +264,18 @@ After the event is created, the bot posts a message with a link to the Discord e
 The bot mentions participants 15 minutes before the event starts.
 
 If an event hasn't started by an hour after its scheduled end time, the bot cancels it. For a multi-event, only that occurrence is cancelled and the rest stay scheduled.
+
+### Interested
+
+Clicking **Interested** on the Discord event's card is another way to join it:
+
+- If you aren't a participant, you're added as one, as long as you can see the event's text channel and, for an event in a voice or stage channel, that channel too. Since the time is already set, you aren't asked for availability.
+- If you're a participant who unsubscribed, you're resubscribed.
+- Clicking **Interested** again to take it back unsubscribes you, unless you're still interested in another of the event's dates, or you're in its voice channel while it's running. If the bot can't check the other dates with Discord, it leaves you subscribed.
+- Only interest the bot has seen counts: you marked it while the bot was running, or it found it when it started or the event was attached. Taking back interest it never saw changes nothing, and neither does Discord clearing everyone's interest when a Discord event ends or is deleted.
+- While an event has only one person, such as one made with **Just Me**, its message says that anyone in the channel can join by clicking **Interested**.
+
+People who clicked **Interested** while the bot was offline, or before an event was [attached](#other-commands), are added when the bot starts or the event is attached. That catch-up only adds people: it doesn't resubscribe anyone who unsubscribed with the button, or unsubscribe anyone who took back their interest while the bot was offline. Bots are never added.
 
 ### Schedule Again
 
@@ -408,7 +442,7 @@ with socket.create_connection(("127.0.0.1", 5000)) as s:
 |------|----------|
 | `event_data.json` | Saved events and [Schedule Again](#schedule-again) buttons. The bot reads it after connecting to Discord to resume events, and only writes it once they've all loaded, so stopping the bot while it starts up can't lose any. To clear the events, delete it while the bot is stopped. |
 | `user_data.json` | Users' saved settings: their `/cutoff` and last-used timezone. Read on login, before the bot connects. |
-| `guild_data.json` | Each server's settings, by server ID: its `/tts` voice, and the voices of text channels that chose their own. Read on login, before the bot connects. |
+| `guild_data.json` | Each server's settings, by server ID: its `/tts` voice, the voices of text channels that chose their own, and whether `/stagenotify` is on. Read on login, before the bot connects. |
 | `backups/` | Snapshots of the three data files, in folders named by date and time. One is taken on startup and every hour after that, if anything changed. All snapshots from the last 2 days are kept, then the last one of each day for 30 days, so the folder holds about 80 at most. The newest is always kept, even when nothing has changed in over 30 days. To restore one, stop the bot and copy its files over the data files. |
 | `data.json` | The single data file of older versions. On startup, it's backed up, split into the three data files above, and deleted. |
 | `scheduler.log` | The full log. The same output is printed to the console. |

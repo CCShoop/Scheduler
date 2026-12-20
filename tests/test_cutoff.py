@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from libs.participant import DEFAULT_HOURS_PAST_MIDNIGHT_CUTOFF, TimeBlock
-from fakes import FakeGuild, at, make_member, read_json, run, write_json
+from fakes import FakeGuild, at, layout_text, make_member, read_json, run, write_json
 from test_lifecycle import FakeInteraction
 
 
@@ -301,8 +301,12 @@ class TestFullAvailabilityTooShort:
 
 
 def test_every_command_and_option_description_fits_discord(sched):
-    # Discord rejects the whole command sync if any description is over 100 characters
+    # Discord rejects the whole command sync if any description is over 100 characters,
+    # or a right-click command's name, which is all it has, is over 32
     for command in sched.client.tree.get_commands():
+        if isinstance(command, sched.app_commands.ContextMenu):
+            assert len(command.name) <= 32, command.name
+            continue
         assert len(command.description) <= 100, command.name
         for parameter in command.parameters:
             assert len(parameter.description) <= 100, f"{command.name} {parameter.name}"
@@ -435,16 +439,51 @@ class TestHelpCommand:
         run(sched.help_command.callback(interaction, topic))
         (kind, kwargs), = interaction.responses
         assert kind == "send_message" and kwargs["ephemeral"]
-        return kwargs["embed"]
+        assert kwargs["view"].has_components_v2()
+        return layout_text(kwargs["view"])
+
+    def shows_in_full(self, sched, text, topic):
+        embed = sched.HELP_TOPICS[topic]
+        # Nothing is cut to fit Components V2's limit
+        assert sched.get_embed_heading(embed) in text
+        assert sched.get_embed_fields_text(embed) in text
 
     def test_blank_shows_the_overview(self, sched):
-        assert self.use(sched, None) is sched.HELP_TOPICS["overview"]
+        self.shows_in_full(sched, self.use(sched, None), "overview")
 
     @pytest.mark.parametrize("topic", ["scheduling", "locations", "commands", "buttons", "availability", "managing", "announcements"])
     def test_shows_the_chosen_topic(self, sched, topic):
-        assert self.use(sched, topic) is sched.HELP_TOPICS[topic]
+        self.shows_in_full(sched, self.use(sched, topic), topic)
 
     def test_offers_each_topic(self, sched):
         (topic,) = sched.help_command.parameters
         assert [choice.value for choice in topic.choices] == list(sched.HELP_TOPICS)
         assert not topic.required
+
+
+class TestFullAvailabilityToggle:
+    def press(self, env, event, member):
+        async def click():
+            buttons = env.sched.AvailabilityButtons(event)
+            interaction = FakeInteraction(member)
+            await buttons.full_button.callback(interaction)
+            return interaction
+        return run(click())
+
+    def test_pressing_it_again_clears_only_today(self, env):
+        tomorrow = TimeBlock(at(1, 18), at(1, 22))
+        a = env.make_participant("a", [tomorrow])
+        b = env.make_participant("b")
+        event = env.make_event([a, b])
+        a.set_full_availability()
+        assert a.full_availability_flag
+        self.press(env, event, a.member)
+        assert [(tb.start_time, tb.end_time) for tb in a.availability] == [(tomorrow.start_time, tomorrow.end_time)]
+        assert not a.full_availability_flag and a.answered
+
+    def test_pressing_it_again_with_nothing_else_leaves_them_unanswered(self, env):
+        a = env.make_participant("a")
+        event = env.make_event([a, env.make_participant("b")])
+        a.set_full_availability()
+        self.press(env, event, a.member)
+        assert a.availability == [] and not a.answered

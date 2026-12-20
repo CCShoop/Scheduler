@@ -18,14 +18,15 @@ _topic("overview", "Event Scheduler Help",
        " Start scheduling in a text channel and the bot asks everyone involved for their availability."
        " Once everyone has answered, it creates the event at the earliest time everyone is free, reminds people before it starts,"
        " and starts and ends it as people join and leave the voice channel."
-       "\n\nRun commands in a server text channel. The bot posts its messages in the channel you run them in."
+       "\n\nRun commands in a server text channel, or in an event's thread. The bot starts a thread in the channel for each event"
+       " and posts the event's messages there, archiving it once the event is over."
        "\nTyped times are in Eastern Time unless you set a timezone.",
        Color.blurple(),
        [("Topics",
          "Pick a topic with `/help topic:` to read more."
          "\n**Scheduling:** /schedule, /create, and who gets invited."
          "\n**Locations:** voice channels, stage channels, and other places."
-         "\n**Other Commands:** /edit, /attach, /availability, /listevents, /listmyevents, /cutoff, and /tts."
+         "\n**Other Commands:** /edit, /attach, /availability, /listevents, /listmyevents, /cutoff, /tts, and /stagenotify."
          "\n**Availability Buttons:** the buttons on the availability message."
          "\n**Entering Availability:** the Enter Availability form and time formats."
          "\n**Managing Events:** the buttons on a created event, reminders, and Schedule Again."
@@ -43,7 +44,8 @@ _topic("scheduling", "Scheduling",
          "\n**location:** A voice or stage channel, or a typed location such as an address. See the Locations topic."
          "\n**description:** A description for the Discord event, shown on its card. Left out if blank."
          "\n**image_url:** An image for the Discord event and the bot's messages."
-         "\n**include_exclude:** Choose users or roles from dropdowns to add (INCLUDE) or leave out (EXCLUDE)."
+         "\n**include_exclude:** Just Me for an event of only you, which others join by clicking Interested on it."
+         " Or choose users or roles from dropdowns to include or exclude."
          "\n**duration:** The length in minutes, up to 1440 (24 hours). The default, 0, sets the length to however long everyone is available."
          "\n**multi_event:** Creates one event on each day everyone is available, instead of a single event."
          "\n**timeout:** How many days to wait for responses before giving up, from 1 to 30. The default is 7."),
@@ -51,6 +53,11 @@ _topic("scheduling", "Scheduling",
          "Creates the event right away at a time you choose. It takes the same options as /schedule except multi_event and timeout, plus:"
          "\n**start_time:** A time such as 2200, or a full ISO date and time such as 2026-10-04T22:00. A time already past moves to the next day."
          "\n**duration:** The length in minutes, from 1 to 1440. The default is 30."),
+        ("Right-click commands",
+         "Right-click (or long-press) in a text channel and open Apps:"
+         "\n**Schedule with...** on a member invites only you and them."
+         "\n**Schedule as Event Name** or **Schedule as Event Description** on a message uses its text, and invites everyone who can see the channel."
+         "\nEach opens a form; leave Start Time blank to collect availability like /schedule, or enter one to create the event like /create."),
         ("Who gets invited",
          "You're always a participant. Without include_exclude, everyone who can see the text channel is invited."
          "\nBots are only invited if you pick one from the users dropdown. In smaller channels the dropdown doesn't list bots or you."
@@ -69,11 +76,13 @@ _topic("locations", "Locations",
          "**Starts:** When every participant is in the voice channel, from 15 minutes before the start time."
          "\n**Ends:** When everyone has left, or when at least half of 4 or more attendees (or all but 5 of more than 10) have been gone for over 5 minutes."
          "\n**Start Event button:** You must be in the voice channel to press it."
+         "\nWhile the event runs, the bot shows its name as the channel's status, if it has the Set Voice Channel Status permission."
          "\nEvents in the same voice channel can't overlap."),
         ("Stage channels",
          "Work like voice channels. When the event starts, the bot opens the stage with the event's name as its topic, and closes it when the event ends."
          "\nIf the stage is already live, or the bot can't open it, the event starts without opening the stage."
-         " Opening and closing stages requires the bot to be a stage moderator in that channel."),
+         " Opening and closing stages requires the bot to be a stage moderator in that channel."
+         "\nTurn on /stagenotify to have Discord notify the server's members when the bot opens a stage."),
         ("Typed locations",
          "**Starts:** At the start time."
          "\n**Ends:** When its duration has passed."
@@ -94,7 +103,8 @@ _topic("commands", "Other Commands",
         ("/attach",
          "Have the bot manage a Discord event that was created outside the bot. The event option suggests the server's events the bot isn't managing yet."
          "\nOther events with the same name and location are added as more occurrences of it."
-         " If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant."),
+         " If the bot already has an event with that name and location, the Discord event is added to it, which only its participants can do. Otherwise, everyone who can see the channel is a participant."
+         "\nAnyone already marked Interested in the attached Discord events who can see the channel joins too."),
         ("/availability",
          "Show everyone's availability for an event in the current channel."),
         ("/listevents",
@@ -112,6 +122,10 @@ _topic("commands", "Other Commands",
          "\nThe setting is for the whole server unless you set scope to This channel, which gives events made in this channel their own voice without changing the server's."
          " Pick server's voice with This channel to go back to the server's voice. It needs the Manage Server permission, unless the server's admins allow others in its Integrations settings. The bot posts who changed it in the channel."
          "\nSee the Voice Announcements topic."),
+        ("/stagenotify",
+         "Turn on or off Discord notifying the server's members when the bot opens a stage for an event. It's off until someone turns it on."
+         "\nNotifying also needs the bot to have the Mention @everyone, @here, and All Roles permission in the stage channel; without it, stages open without notifying."
+         " It needs the Manage Server permission, unless the server's admins allow others in its Integrations settings. The bot posts who changed it in the channel."),
         ("/help",
          "Show this help. Pick a topic to read about it.")])
 
@@ -125,7 +139,8 @@ _topic("buttons", "Availability Buttons",
          "\nDiscord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time."
          " Use /cutoff to move it to your midnight."
          "\nIf that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead."
-         "\nIf someone else enters availability later than that, yours is extended to match."),
+         "\nIf someone else enters availability later than that, yours is extended to match."
+         "\nPressing it again takes it back, clearing only today's availability. Times you entered for other days stay."),
         ("Copy From Other Event",
          "Copies your availability from another event you're in. If you're in more than one, choose which event to copy from."
          "\nIf you left a note in any other event, even without entering availability there, you can also choose one to copy your note from."),
@@ -172,7 +187,7 @@ _topic("availability", "Entering Availability",
 
 _topic("managing", "Managing Events",
        "Once an event is created, the bot posts a message with a link to the Discord event, which Discord shows as a card,"
-       " and these buttons. It mentions participants 15 minutes before the event starts.",
+       " and these buttons. The card stays on the message once the event ends. It mentions participants 15 minutes before the event starts.",
        Color.magenta(),
        [("Start Event / End Event",
          "Starts the event, then changes to an End button. It can be pressed from 15 minutes before the start time."
@@ -188,6 +203,9 @@ _topic("managing", "Managing Events",
          "\nJoining the voice channel while the event is running resubscribes you, so you can't unsubscribe while you're in it."),
         ("Reschedule Event",
          "Starts collecting availability again with the same participants."),
+        ("Interested",
+         "Clicking Interested on the Discord event's card adds you as a participant, if you can see its text channel and voice channel, or resubscribes you."
+         "\nTaking it back unsubscribes you, unless you're still interested in another of its dates, or you're in its voice channel while it's running."),
         ("Cancel Event",
          "Cancels the event."),
         ("Events that never start",
