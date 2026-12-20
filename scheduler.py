@@ -945,7 +945,8 @@ async def cleanup():
 
 
 async def disable_and_close():
-    for event in client.events:
+    # Buttons pressed meanwhile can add or remove events
+    for event in client.events.copy():
         if event.availability_buttons is not None:
             event.availability_buttons.respond_button.disabled = True
             event.availability_buttons.full_button.disabled = True
@@ -1159,6 +1160,8 @@ class Event:
         self.event_buttons_message: Message = event_buttons_message
         self.event_buttons: EventButtons = event_buttons
         self.create_lock: asyncio.Lock = asyncio.Lock()
+        # Held while getting the thread, so messages sent at once don't each start a thread
+        self.thread_lock: asyncio.Lock = asyncio.Lock()
         self.ready_to_create: bool = ready_to_create
         self.created: bool = created
         self.started: bool = started
@@ -1876,21 +1879,23 @@ class Event:
         Gets where the event's messages are sent: its thread, started if it doesn't have one and reopened if it was archived
         for inactivity, or its text channel if it can't have one.
         """
-        await self.ensure_thread()
-        thread = await self.get_thread()
-        if thread is None and self.thread_id is None:
-            # It was deleted, so a new one is started
+        # The availability and event buttons messages have their own locks, so they can get here at the same time
+        async with self.thread_lock:
             await self.ensure_thread()
             thread = await self.get_thread()
-        if thread is None:
-            return self.text_channel
-        if thread.name != get_thread_name(self.name):
-            # Scheduled again under a new name in the same thread
-            await self.rename_thread()
-        else:
-            await self.unarchive_thread(thread)
-        await self.add_participants_to_thread(thread)
-        return thread
+            if thread is None and self.thread_id is None:
+                # It was deleted, so a new one is started
+                await self.ensure_thread()
+                thread = await self.get_thread()
+            if thread is None:
+                return self.text_channel
+            if thread.name != get_thread_name(self.name):
+                # Scheduled again under a new name in the same thread
+                await self.rename_thread()
+            else:
+                await self.unarchive_thread(thread)
+            await self.add_participants_to_thread(thread)
+            return thread
 
     async def add_participants_to_thread(self, thread) -> None:
         """
@@ -2528,6 +2533,9 @@ class Event:
             if not self.is_external and self.voice_channel is not None \
                     and not self.voice_channel.permissions_for(member).view_channel:
                 return False
+            # Added while their member was looked up, e.g. by marking another date interested at the same time
+            if self.is_participant(member):
+                return False
             self.participants.append(Participant(member=member, answered=True))
             logger.info(f"[{self}] {member.name} joined by marking themselves interested")
         if update_message:
@@ -2601,6 +2609,10 @@ class Event:
             return False
         if await self.is_interested_in_another_date(user, guild_event_id):
             logger.info(f"[{self}] {participant.member.name} unmarked a date as interested, but is still interested in another")
+            return False
+        # Marked interested again while that was checked
+        if user.id in self.interested_user_ids:
+            logger.info(f"[{self}] {participant.member.name} marked themselves interested again, so they stay subscribed")
             return False
         participant.subscribed = False
         logger.info(f"[{self}] {participant.member.name} unsubscribed by unmarking themselves as interested")
@@ -4622,6 +4634,19 @@ class ScheduleAgainModal(Modal):
 
     async def on_submit(self, interaction: Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+        if self.after_buttons is None:
+            await self.schedule_again(interaction)
+            return
+        # Only one of the forms open on the buttons schedules the event again
+        async with self.after_buttons.schedule_again_lock:
+            if self.after_buttons not in client.schedule_again_events:
+                await interaction.followup.send(content=f"{self.event} was already scheduled again or forgotten.",
+                                                ephemeral=True)
+                return
+            await self.schedule_again(interaction)
+
+    async def schedule_again(self, interaction: Interaction) -> None:
+        """Schedules the event again from the submitted form, removing the buttons it was opened from if it was."""
         logger.info(f"[{self.event_name.value}] {interaction.user.name} scheduled again")
         event_name = self.event_name.value
         try:
@@ -4672,6 +4697,8 @@ class ScheduleAgainModal(Modal):
                 content = f"Error: {e}\n"
                 content += "You can get the correct format from https://time.lol."
                 await interaction.followup.send(content=content, ephemeral=True)
+                # Kept, so it can be tried again
+                return
         else:
             [participant.confirm_answered() for participant in self.event.participants]
             await schedule(event_name=event_name,
@@ -5628,6 +5655,8 @@ class ScheduleAgainButtons:
         self.forget_button = self.add_forget_button()
         self.expires_at = expires_at or now() + SCHEDULE_AGAIN_TIMEOUT
         self.message = None
+        # Held while a Schedule Again form is submitted, since several people can have it open
+        self.schedule_again_lock: asyncio.Lock = asyncio.Lock()
         client.schedule_again_events.append(self)
 
     @classmethod
@@ -5782,6 +5811,9 @@ class ScheduleAgainButtons:
         return button
 
     async def remove(self):
+        # Already removed, e.g. Forget pressed by two people at once, or forgotten while being scheduled again
+        if self not in client.schedule_again_events:
+            return
         logger.info(f"[{self.event}] schedule again buttons forgotten")
         client.schedule_again_events.remove(self)
         self.schedule_again_button.disabled = True
