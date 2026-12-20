@@ -544,6 +544,19 @@ class TestPersistence:
         assert loaded.scheduled_events == event.scheduled_events
         assert [p.member for p in loaded.participants] == [a.member]
 
+    def test_round_trips_last_pinged_id(self, env, monkeypatch):
+        b = env.make_participant("b")
+        event = env.make_event([env.make_participant("a"), b])
+        event.last_pinged_id = b.member.id
+        loaded = self.load(env, monkeypatch, self.save_data(env, event))
+        assert loaded.last_pinged_id == b.member.id
+
+    def test_data_without_last_pinged_id_has_none(self, env, monkeypatch):
+        event = env.make_event([env.make_participant("a")])
+        data = self.save_data(env, event)
+        del data["last_pinged_id"]
+        assert self.load(env, monkeypatch, data).last_pinged_id is None
+
     def test_round_trips_id(self, env, monkeypatch):
         event = env.make_event([env.make_participant("a")])
         loaded = self.load(env, monkeypatch, self.save_data(env, event))
