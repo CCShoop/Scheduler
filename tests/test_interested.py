@@ -327,3 +327,46 @@ class TestInterestPersistence:
         else:
             data["interested_user_ids"] = value
         assert self.load(env, monkeypatch, data).interested_user_ids == ({7} if isinstance(value, list) else set())
+
+
+class TestRaces:
+    def test_marking_interested_again_during_the_other_date_check_keeps_them_subscribed(self, env):
+        event, scheduled_event, _ = setup(env)
+        other = env.make_participant("other")
+        event.participants.append(other)
+        second_date = FakeScheduledEvent(at(2, 20))
+        event.scheduled_events.append(second_date)
+        mark_interested(env, scheduled_event, other.member)
+
+        async def users(limit=None):
+            # Discord reports them marking interested again while their other dates are listed
+            await env.sched.on_scheduled_event_user_add(scheduled_event, other.member)
+            return
+            yield
+
+        second_date.users = users
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        assert other.subscribed
+        assert other.member.id in event.interested_user_ids
+
+    def test_marking_two_dates_at_once_adds_them_once(self, env, monkeypatch):
+        event, scheduled_event, visible = setup(env)
+        second_date = FakeScheduledEvent(at(2, 20))
+        event.scheduled_events.append(second_date)
+        member = new_member(env, "newbie")
+        visible.add(member.id)
+        real_find_member = env.sched.find_member
+
+        async def slow_find_member(guild, member_id):
+            # Not cached, so it's fetched from Discord, which lets the other date's report through meanwhile
+            await env.sched.asyncio.sleep(0)
+            return await real_find_member(guild, member_id)
+
+        monkeypatch.setattr(env.sched, "find_member", slow_find_member)
+
+        async def both():
+            await env.sched.asyncio.gather(env.sched.on_scheduled_event_user_add(scheduled_event, member),
+                                           env.sched.on_scheduled_event_user_add(second_date, member))
+
+        run(both())
+        assert ids(event).count(member.id) == 1

@@ -9,9 +9,10 @@ from fakes import run
 
 @pytest.fixture
 def images(env, tmp_path, monkeypatch):
-    """A working directory for image files, with the cleanup due to run."""
+    """A working directory for image files, with the cleanup due to run once the saved events have loaded."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(env.sched, "images_cleaned_up_at", None)
+    monkeypatch.setattr(env.sched.client, "events_loaded", True)
 
     def make(file_name, age_minutes=60):
         path = tmp_path / file_name
@@ -24,6 +25,14 @@ def images(env, tmp_path, monkeypatch):
 
 
 class TestCleanUpImages:
+    def test_waits_for_saved_events_to_load(self, env, images, monkeypatch):
+        # A saved event that hasn't loaded yet still uses its image
+        image = images("Not Loaded Yet.png")
+        monkeypatch.setattr(env.sched.client, "events_loaded", False)
+        env.sched.clean_up_images()
+        assert image.exists()
+        assert env.sched.images_cleaned_up_at is None
+
     def test_deletes_images_no_event_uses(self, env, images):
         leftover = images("Old Event.png")
         env.sched.clean_up_images()

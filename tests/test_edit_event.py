@@ -913,3 +913,34 @@ class TestAvailabilityCommand:
         (followup,) = choice.followups
         assert env.sched.get_embed_heading(chosen.get_availability_embed()) in layout_text(followup["view"])
 
+
+
+class TestMovingWhenADateCantBeMoved:
+    def test_the_other_dates_and_changes_still_happen(self, env):
+        event = make_created(env, days=(1, 2))
+        first, second = event.scheduled_events
+
+        async def fail(**kwargs):
+            raise RuntimeError("Unknown Guild Scheduled Event")
+
+        first.edit = fail
+        embed = run(env.sched.edit_event(event, location="Park", description="Bring snacks."))
+        assert event.location == "Park"
+        changes = {key: value for edit in second.edits for key, value in edit.items()}
+        assert changes["location"] == "Park" and changes["description"] == "Bring snacks."
+        assert event.description == "Bring snacks."
+        location = dict(fields(embed))["Location"]
+        assert location.endswith("The Discord event couldn't be updated, so it may still show the old location.")
+
+
+    @pytest.mark.parametrize("what, kwargs", [("name", {"name": "Renamed"}), ("description", {"description": "New."})])
+    def test_renaming_or_describing_notes_a_date_that_couldnt_be_changed(self, env, what, kwargs):
+        event = make_created(env, days=(1, 2))
+
+        async def fail(**changes):
+            raise RuntimeError("Unknown Guild Scheduled Event")
+
+        event.scheduled_events[0].edit = fail
+        embed = run(env.sched.edit_event(event, **kwargs))
+        assert dict(fields(embed))[what.title()].endswith(f"so it may still show the old {what}.")
+        assert event.scheduled_events[1].edits == [kwargs]
