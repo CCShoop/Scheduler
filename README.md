@@ -217,7 +217,7 @@ The availability message has these buttons:
 | Button | What it does |
 |--------|--------------|
 | **Enter Availability** | Opens a form for entering when you're free. |
-| **Full Availability (Today)** | Marks you as available from now until midnight Eastern Time, or the time you set with `/cutoff`. Discord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time. Use `/cutoff` to move it to your midnight. If that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead. If someone else enters availability later than that, yours is extended to match. |
+| **Full Availability (Today)** | Marks you as available from now until midnight Eastern Time, or the time you set with `/cutoff`. Discord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time. Use `/cutoff` to move it to your midnight. If that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead. If someone else enters availability later than that, yours is extended to match. Pressing it again takes it back, clearing only today's availability; times you entered for other days stay. |
 | **Copy From Other Event** | Copies your availability from another event you're in. If you're in more than one, choose which event to copy from. |
 | **Unsubscribe / Resubscribe** | Stops the bot from mentioning you. You're still a participant. Press it again to resubscribe. Your status shows in the availability message. |
 | **Cancel Scheduling** | Cancels the event, with an optional reason. |

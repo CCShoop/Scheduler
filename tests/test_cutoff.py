@@ -459,3 +459,31 @@ class TestHelpCommand:
         (topic,) = sched.help_command.parameters
         assert [choice.value for choice in topic.choices] == list(sched.HELP_TOPICS)
         assert not topic.required
+
+
+class TestFullAvailabilityToggle:
+    def press(self, env, event, member):
+        async def click():
+            buttons = env.sched.AvailabilityButtons(event)
+            interaction = FakeInteraction(member)
+            await buttons.full_button.callback(interaction)
+            return interaction
+        return run(click())
+
+    def test_pressing_it_again_clears_only_today(self, env):
+        tomorrow = TimeBlock(at(1, 18), at(1, 22))
+        a = env.make_participant("a", [tomorrow])
+        b = env.make_participant("b")
+        event = env.make_event([a, b])
+        a.set_full_availability()
+        assert a.full_availability_flag
+        self.press(env, event, a.member)
+        assert [(tb.start_time, tb.end_time) for tb in a.availability] == [(tomorrow.start_time, tomorrow.end_time)]
+        assert not a.full_availability_flag and a.answered
+
+    def test_pressing_it_again_with_nothing_else_leaves_them_unanswered(self, env):
+        a = env.make_participant("a")
+        event = env.make_event([a, env.make_participant("b")])
+        a.set_full_availability()
+        self.press(env, event, a.member)
+        assert a.availability == [] and not a.answered

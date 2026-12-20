@@ -561,6 +561,19 @@ class Participant:
         if not self.availability:
             self.answered = False
 
+    def clear_full_availability(self) -> None:
+        """
+        Takes back Full Availability by clearing what it covers, today from midnight to the user's cutoff past it,
+        leaving availability on other days alone. The participant is unanswered only if nothing is left.
+        """
+        self.full_availability_flag = False
+        today = datetime.now().astimezone()
+        start_time = to_local(datetime(today.year, today.month, today.day))
+        self.remove_from_availability(TimeBlock(start_time, self.get_full_availability_end(today)))
+        # Unanswered here rather than by a later confirm_answered(), which would take it as expiry
+        if not self.availability:
+            self.answered = False
+
     def set_specific_availability(self, avail_string: str, date_string: str) -> None:
         """
         Sets a specific availability for the user with string parsing.

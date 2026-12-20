@@ -138,7 +138,8 @@ _topic("buttons", "Availability Buttons",
          "\nDiscord shows times in your own timezone, so outside Eastern Time this can look like it ends early, e.g. at 11 PM in Central Time."
          " Use /cutoff to move it to your midnight."
          "\nIf that time has already passed today, or is too soon to fit the event starting now, the bot tells you instead."
-         "\nIf someone else enters availability later than that, yours is extended to match."),
+         "\nIf someone else enters availability later than that, yours is extended to match."
+         "\nPressing it again takes it back, clearing only today's availability. Times you entered for other days stay."),
         ("Copy From Other Event",
          "Copies your availability from another event you're in. If you're in more than one, choose which event to copy from."
          "\nIf you left a note in any other event, even without entering availability there, you can also choose one to copy your note from."),

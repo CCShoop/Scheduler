@@ -5137,7 +5137,8 @@ class AvailabilityButtons(LayoutView):
             # Participant no longer has full availability
             else:
                 logger.info(f'[{self.event}] {participant} deselected full availability')
-                participant.set_no_availability()
+                # Only today's, which is all Full Availability covers, so other days' availability stays
+                participant.clear_full_availability()
                 await self.event.update_availability_message()
             embed = get_participants_other_unanswered_events_embed(self.event, participant)
             if embed:
