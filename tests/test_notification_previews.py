@@ -129,4 +129,4 @@ class TestDirectMessages:
         event = env.make_event([a, env.make_participant("b")])
         event.expired_participants.append(a)
         run(event.send_expired_availability_messages())
-        assert sent[0]["content"] == f"Your availability for {event} expired"
+        assert sent[0]["content"] == f"Your availability expired for {event}"
