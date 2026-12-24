@@ -2317,7 +2317,7 @@ class Event:
             If the event has ended, includes the provided end time in the embed.
         card: :class:`bool`
             Whether the message shows the guild event's card, which already shows the name, image, location,
-            description, and next start time, so the embed leaves them out, with a status only when it's news.
+            description, and next start and end time, so the embed leaves them out, with a status only when it's news.
         listed: :class:`bool`
             Whether the event is listed with others, whose footers would run together,
             so who scheduled it is a field instead.
@@ -2332,9 +2332,11 @@ class Event:
                       color=Color.green())
         if self.image_url and not card:
             embed.set_thumbnail(url=self.image_url)
-        embed.add_field(name="Duration",
-                        value=self.duration_string,
-                        inline=False)
+        # The card shows the planned start and end, but not how long an ended occurrence actually ran
+        if not card or end_time is not None:
+            embed.add_field(name="Duration",
+                            value=self.duration_string,
+                            inline=False)
         if not card:
             embed.add_field(name="Location",
                             value=f"{self.text_channel.mention}\n{self.location_string}",
@@ -3015,6 +3017,9 @@ class Event:
         # Interested on the card joins the event, which isn't obvious when it's just one person's
         if card and end_time is None and self.is_solo:
             embeds[0].add_field(name="Join", value="Anyone in this channel can join by clicking **Interested** on the event.", inline=False)
+        # With nothing the card doesn't already show, only the footer would be left
+        if card and not embeds[0].fields:
+            return []
         return embeds
 
     @property
