@@ -207,7 +207,7 @@ When `/tts` is set to an engine, the bot joins an event's voice or stage channel
 
 ### Adding an image later
 
-Use `/edit` with `image_url` in the event's text channel. If the event has been created, the bot updates the Discord event's image. If not, it uses the image once the event is created.
+Use `/edit` with `image_url` in the event's text channel. If the event has been created, the bot updates the Discord event's image. If not, it uses the image once the event is created. Either way, the bot downloads the image right away, so it doesn't matter if the link expires later. If it can't be downloaded, the event keeps the image it had.
 
 ---
 
@@ -281,7 +281,7 @@ People who clicked **Interested** while the bot was offline, or before an event 
 
 ### Schedule Again
 
-When an event ends or is cancelled, the bot shows a **Schedule Again** button for about a week. It reuses the location and participants, and lets you change the name, duration, image URL, start time, and description:
+When an event ends or is cancelled, the bot shows a **Schedule Again** button for about a week. It reuses the location and participants, and lets you change the name, duration, image URL, start time, and description. If you leave the image URL as it is, the bot reuses its saved copy of the image, even if the link has expired:
 
 - Leave **Start Time** blank to start collecting availability again, as with `/schedule`.
 - Enter a **Start Time** to create the event at that time, as with `/create`. A **Duration** of `0` or blank uses 30 minutes, since an automatic length only works when collecting availability.
