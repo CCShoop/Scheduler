@@ -1,6 +1,7 @@
 '''Written by Cael Shoop.'''
 
 import os
+import shutil
 import uuid
 import signal
 import logging
@@ -2250,7 +2251,9 @@ class Event:
                                                                       **description_kwargs,
                                                                       **self.get_location_kwargs(start_time))
             if scheduled_event is not None:
-                await self.save_image_to_file()
+                # Usually saved when it was set, since Discord's image links expire
+                if not self.has_image_saved:
+                    await self.save_image_to_file()
                 self.remember_guild_event(scheduled_event)
                 if self.has_image_saved:
                     self.remember_guild_event(await scheduled_event.edit(image=self.get_image()))
@@ -2447,6 +2450,21 @@ class Event:
         """
         with open(self.image_path, 'rb') as file:
             return file.read()
+
+    def copy_image_file(self, image_path: str) -> None:
+        """
+        Copies another event's saved image to use as this event's.
+
+        Arguments
+        ---------
+        image_path: :class:`str`
+            The path of the other event's image file.
+        """
+        try:
+            shutil.copyfile(image_path, self.image_path)
+            logger.info(f"[{self}] Copied image from {image_path}")
+        except Exception as e:
+            logger.error(f"[{self}] Failed to copy image from {image_path}: {e}")
 
     def delete_image_file(self) -> None:
         """
@@ -3580,11 +3598,11 @@ class Event:
     async def remove(self) -> None:
         """
         Deletes the event's image file, archives its thread, and removes the event from the client's event list.
-        A thread whose Schedule Again buttons can still be pressed is archived once they're gone instead.
+        If its Schedule Again buttons can still be pressed, its image is deleted and its thread archived once they're gone instead.
         """
         if self.after_buttons is None or self.after_buttons not in client.schedule_again_events:
             await self.archive_thread()
-        self.delete_image_file()
+            self.delete_image_file()
         if self in client.events:
             client.events.remove(self)
         logger.info(f'[{self}] Removed from client events list')
@@ -4713,6 +4731,10 @@ class ScheduleAgainModal(Modal):
                                             ephemeral=True)
             return
         event_image_url = self.event_image_url.value
+        # The event's saved image is used unless the link was changed, since Discord's image links expire
+        image_path = None
+        if event_image_url and event_image_url == self.event.image_url and self.event.has_image_saved:
+            image_path = self.event.image_path
         event_description = self.event_description.value
         voice_channel, location = self.event.voice_channel, self.event.location
         voice_channels = get_voice_channels(self.event.guild)
@@ -4739,6 +4761,7 @@ class ScheduleAgainModal(Modal):
                              start_time=event_start_time,
                              scheduler_id=interaction.user.id,
                              image_url=event_image_url,
+                             image_path=image_path,
                              description=event_description,
                              usernames=self.event.participants,
                              duration=event_duration,
@@ -4763,6 +4786,7 @@ class ScheduleAgainModal(Modal):
                            location=location,
                            scheduler_id=interaction.user.id,
                            image_url=event_image_url,
+                           image_path=image_path,
                            description=event_description,
                            usernames=", ".join([str(p.member.id) for p in self.event.participants]),
                            duration=event_duration,
@@ -5863,6 +5887,9 @@ class ScheduleAgainButtons:
                 await self.event.edit_message(self.message, view=self.view_without_buttons())
             except Exception as e:
                 logger.error(f"[{self}] Error in AfterButtons remove while editing message: {e}")
+        # The event's image was kept for these buttons
+        if self.event not in client.events:
+            self.event.delete_image_file()
         # The event's thread was left open for these buttons, unless it was scheduled again into it
         if self.event not in client.events and not any(event.thread_id == self.event.thread_id for event in client.events):
             await self.event.archive_thread()
@@ -6722,11 +6749,9 @@ async def edit_event(event: Event,
                                 value=f"image is already {event.image_url}",
                                 inline=False)
             else:
-                event.delete_image_file()
                 event.image_url = image_url
-                if event.created:
-                    # Clears image_url if the image can't be downloaded
-                    await event.save_image_to_file()
+                # Clears image_url and keeps the old image's file if the image can't be downloaded
+                await event.save_image_to_file()
                 if event.image_url:
                     note = ""
                     if event.has_image_saved:
@@ -7081,7 +7106,8 @@ async def create(event_name: str,
                  multi_event: Optional[bool] = False,
                  location: Optional[str] = None,
                  thread_id: Optional[int] = None,
-                 thread_member_ids: Optional[set[int]] = None):
+                 thread_member_ids: Optional[set[int]] = None,
+                 image_path: Optional[str] = None):
     """
     Creates an event with a specified start time.
 
@@ -7125,6 +7151,8 @@ async def create(event_name: str,
         A thread to send the event's messages in, such as the one of the event it's scheduled again from.
     thread_member_ids: :class:`Optional[set[int]]`
         Who the bot already added to that thread.
+    image_path: :class:`Optional[str]`
+        An already saved copy of the image to use instead of downloading it.
 
     Returns
     -------
@@ -7228,6 +7256,8 @@ async def create(event_name: str,
                   start_times=start_times,
                   thread_id=thread_id,
                   thread_member_ids=thread_member_ids)
+    if image_path is not None:
+        event.copy_image_file(image_path)
     await event.make_scheduled_events()
     availability_states = get_availability_states()
     client.events.append(event)
@@ -7314,7 +7344,8 @@ async def schedule(event_name: str,
                    timeout_days: Optional[int] = DEFAULT_EVENT_TIMEOUT_DAYS,
                    location: Optional[str] = None,
                    thread_id: Optional[int] = None,
-                   thread_member_ids: Optional[set[int]] = None):
+                   thread_member_ids: Optional[set[int]] = None,
+                   image_path: Optional[str] = None):
     """
     Starts the scheduling of an event.
 
@@ -7359,6 +7390,8 @@ async def schedule(event_name: str,
         A thread to send the event's messages in, such as the one of the event it's scheduled again from.
     thread_member_ids: :class:`Optional[set[int]]`
         Who the bot already added to that thread.
+    image_path: :class:`Optional[str]`
+        An already saved copy of the image to use instead of downloading it.
 
     Returns
     -------
@@ -7412,6 +7445,18 @@ async def schedule(event_name: str,
                   timeout_at=timeout_at,
                   thread_id=thread_id,
                   thread_member_ids=thread_member_ids)
+    if image_path is not None:
+        event.copy_image_file(image_path)
+    # Downloaded now, since Discord's image links can expire before everyone has answered
+    if not event.has_image_saved:
+        await event.save_image_to_file()
+    # Kept if the download failed, so that it's tried again when the event is created
+    event.image_url = image_url
+    # Another event with the name may have been added during the download
+    if event_name in [other_event.name for other_event in client.events]:
+        event.delete_image_file()
+        logger.info(f"[{event_name}] Scheduling cancelled due to existing name")
+        raise Exception(f"Sorry, I already have an event called {event_name}. Please choose a different name.")
     availability_states = get_availability_states()
     client.events.append(event)
 
