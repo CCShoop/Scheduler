@@ -370,3 +370,123 @@ class TestRaces:
 
         run(both())
         assert ids(event).count(member.id) == 1
+
+
+class TestSubscriptionMessage:
+    @pytest.fixture
+    def sent(self, env, monkeypatch):
+        """What's sent in the event's thread."""
+        contents = []
+
+        async def send(content):
+            contents.append(content)
+
+        async def get_message_channel(self):
+            return SimpleNamespace(send=send)
+
+        monkeypatch.setattr(env.sched.Event, "get_message_channel", get_message_channel)
+        return contents
+
+    def test_says_when_interest_resubscribes_and_unsubscribes(self, env, sent):
+        event, scheduled_event, _ = setup(env)
+        other = env.make_participant("other")
+        other.subscribed = False
+        event.participants.append(other)
+        mark_interested(env, scheduled_event, other.member)
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        assert sent == [f"{other.member.mention} is now subscribed to {event}.",
+                        f"{other.member.mention} is now unsubscribed from {event}."]
+
+    def test_says_when_someone_joins(self, env, sent):
+        event, scheduled_event, visible = setup(env)
+        member = new_member(env, "fan")
+        visible.add(member.id)
+        mark_interested(env, scheduled_event, member)
+        assert sent == [f"{member.mention} is now subscribed to {event}."]
+
+    def test_says_nothing_when_nothing_changes(self, env, sent):
+        event, scheduled_event, _ = setup(env)
+        mark_interested(env, scheduled_event, event.participants[0].member)
+        assert sent == []
+
+    def test_catch_up_says_nothing(self, env, sent):
+        event, scheduled_event, visible = setup(env)
+        fan = new_member(env, "fan")
+        visible.add(fan.id)
+        scheduled_event.interested = [fan]
+        assert run(event.add_interested_users())
+        assert sent == []
+
+    def test_failing_to_send_is_not_fatal(self, env, monkeypatch):
+        event, scheduled_event, _ = setup(env)
+        owner = event.participants[0]
+        owner.subscribed = False
+
+        async def get_message_channel(self):
+            raise RuntimeError("Discord is down")
+
+        monkeypatch.setattr(env.sched.Event, "get_message_channel", get_message_channel)
+        mark_interested(env, scheduled_event, owner.member)
+        assert owner.subscribed
+
+
+class TestSubscriptionCooldown:
+    def press(self, env, event, member):
+        async def go():
+            interaction = FakeInteraction(member)
+            await env.sched.EventButtons(event).unsubscribe_button.callback(interaction)
+            return interaction
+
+        return run(go())
+
+    def expire(self, env, event, member):
+        event.subscription_changed_at[member.id] -= env.sched.SUBSCRIPTION_COOLDOWN
+
+    def setup(self, env, subscribed):
+        event, scheduled_event, _ = setup(env)
+        event.start_times = [scheduled_event.start_time]
+        other = env.make_participant("other")
+        other.subscribed = subscribed
+        event.participants.append(other)
+        return event, scheduled_event, other
+
+    @pytest.mark.parametrize("subscribed", [False, True])
+    def test_button_is_refused_after_interested(self, env, subscribed):
+        event, scheduled_event, other = self.setup(env, subscribed)
+        mark_interested(env, scheduled_event, other.member)
+        interaction = self.press(env, event, other.member)
+        assert other.subscribed
+        ((kind, kwargs),) = interaction.responses
+        assert kind == "send_message" and kwargs["ephemeral"]
+        assert kwargs["content"].startswith(f"You're subscribed to {event}. You can change that <t:")
+        self.expire(env, event, other.member)
+        self.press(env, event, other.member)
+        assert not other.subscribed
+
+    def test_button_is_refused_after_taking_interest_back(self, env):
+        event, scheduled_event, other = self.setup(env, True)
+        mark_interested(env, scheduled_event, other.member)
+        self.expire(env, event, other.member)
+        run(env.sched.on_scheduled_event_user_remove(scheduled_event, other.member))
+        interaction = self.press(env, event, other.member)
+        assert not other.subscribed
+        assert interaction.responses[0][1]["content"].startswith(f"You're unsubscribed from {event}.")
+
+    @pytest.mark.parametrize("subscribed", [False, True])
+    def test_button_is_refused_after_itself(self, env, subscribed):
+        event, _, other = self.setup(env, subscribed)
+        self.press(env, event, other.member)
+        self.press(env, event, other.member)
+        assert other.subscribed is not subscribed
+
+    def test_others_are_not_affected(self, env):
+        event, scheduled_event, other = self.setup(env, True)
+        mark_interested(env, scheduled_event, event.participants[0].member)
+        self.press(env, event, other.member)
+        assert not other.subscribed
+
+    def test_interested_still_works_after_the_button(self, env):
+        event, scheduled_event, other = self.setup(env, True)
+        self.press(env, event, other.member)
+        mark_interested(env, scheduled_event, other.member)
+        assert other.subscribed

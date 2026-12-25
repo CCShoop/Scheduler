@@ -258,7 +258,7 @@ After the event is created, the bot posts a message with a link to the Discord e
 |--------|--------------|
 | **Start Event / End Event** | Starts the event manually, then changes to an End button. It can be pressed from 15 minutes before the start time. Events also start automatically when every participant joins the voice channel, and end when everyone leaves, or when at least half of 4 or more attendees (or all but 5 of more than 10) have been gone for over 5 minutes. Events at a [typed location](#locations) start at their start time and end when their duration has passed. If the previous event in the same voice or stage channel is still going and this one is scheduled right after it, a participant of both can press Start to end the previous event and start this one, after confirming. |
 | **End and Forget** | Ends the event, and the bot stops tracking it. |
-| **Unsubscribe / Resubscribe** | Stops the bot from mentioning you about this event. Press it again to resubscribe. Joining the voice channel while the event is running also resubscribes you, so you can't unsubscribe while you're in it. |
+| **Unsubscribe / Resubscribe** | Stops the bot from mentioning you about this event. Press it again to resubscribe. It can't be used for 30 seconds after you press it or click **Interested**. Joining the voice channel while the event is running also resubscribes you, so you can't unsubscribe while you're in it. |
 | **Reschedule Event** | Restarts availability collection with the same participants. |
 | **Cancel Event** | Cancels the event. |
 
@@ -274,6 +274,7 @@ Clicking **Interested** on the Discord event's card is another way to join it:
 - If you're a participant who unsubscribed, you're resubscribed.
 - Clicking **Interested** again to take it back unsubscribes you, unless you're still interested in another of the event's dates, or you're in its voice channel while it's running. If the bot can't check the other dates with Discord, it leaves you subscribed.
 - Only interest the bot has seen counts: you marked it while the bot was running, or it found it when it started or the event was attached. Taking back interest it never saw changes nothing, and neither does Discord clearing everyone's interest when a Discord event ends or is deleted.
+- When this subscribes or unsubscribes you, the bot says so in the event's thread.
 - While an event has only one person, such as one made with **Just Me**, its message says that anyone in the channel can join by clicking **Interested**.
 
 People who clicked **Interested** while the bot was offline, or before an event was [attached](#other-commands), are added when the bot starts or the event is attached. That catch-up only adds people: it doesn't resubscribe anyone who unsubscribed with the button, or unsubscribe anyone who took back their interest while the bot was offline. Bots are never added.

@@ -1,6 +1,7 @@
 '''Written by Cael Shoop.'''
 
 import os
+import math
 import shutil
 import uuid
 import signal
@@ -149,6 +150,10 @@ START_BUTTON_LEAD: timedelta = timedelta(minutes=max(REMINDER_TIME_MINUTES, STAR
 
 # How long a non-participant who presses an event's cancel button is blocked from its buttons
 BLOCK_DURATION: timedelta = timedelta(minutes=5)
+
+# How long after someone clicks Interested or presses a created event's Unsubscribe / Resubscribe button that the button
+# is refused, so that pressing it right after Interested resubscribed them doesn't unsubscribe them again
+SUBSCRIPTION_COOLDOWN: timedelta = timedelta(seconds=30)
 
 
 # Time between cleanups of image files left behind by events the bot no longer has
@@ -1196,6 +1201,8 @@ class Event:
         self.availability_resent_at: datetime = availability_resent_at or now()
         self.availability_input_timer: Optional[datetime] = availability_input_timer
         self.after_buttons: AfterButtons = None
+        # When each user last clicked Interested or pressed Unsubscribe / Resubscribe, by user ID
+        self.subscription_changed_at: dict[int, datetime] = {}
         self.voice_channel_prompt: Optional[VoiceChannelPrompt] = None
         self.voice_channel_prompt_checked_at: Optional[datetime] = None
         self.unresolved_participants: list[dict] = unresolved_participants or []
@@ -2553,6 +2560,29 @@ class Event:
             participant = Participant(member=member)
             self.participants.append(participant)
 
+    def start_subscription_cooldown(self, user_id: int) -> None:
+        """Has the created event's Unsubscribe / Resubscribe button refuse the user for SUBSCRIPTION_COOLDOWN."""
+        # Not truncated to the minute like now()
+        self.subscription_changed_at[user_id] = datetime.now().astimezone()
+
+    def get_subscription_cooldown_end(self, user_id: int) -> Optional[datetime]:
+        """Gets when the user can press Unsubscribe / Resubscribe again, or None if they already can."""
+        changed_at = self.subscription_changed_at.get(user_id)
+        if changed_at is None or datetime.now().astimezone() >= changed_at + SUBSCRIPTION_COOLDOWN:
+            return None
+        return changed_at + SUBSCRIPTION_COOLDOWN
+
+    async def send_subscription_message(self, participant: Participant) -> None:
+        """
+        Tells a participant in the event's thread that clicking Interested subscribed or unsubscribed them,
+        since Discord doesn't let the bot reply to that click.
+        """
+        change = "subscribed to" if participant.subscribed else "unsubscribed from"
+        try:
+            await (await self.get_message_channel()).send(content=f"{participant.member.mention} is now {change} {self}.")
+        except Exception as e:
+            logger.warning(f"[{self}] Failed to tell {participant.member.name} they're {change} it: {e}")
+
     async def add_interested_user(self, user: User, resubscribe: bool = True, update_message: bool = True) -> bool:
         """
         Adds someone who marked themselves interested in one of the event's guild events as a participant,
@@ -2567,7 +2597,7 @@ class Event:
             Whether interest resubscribes them if they're an unsubscribed participant.
             Off when syncing interest that may predate their unsubscribing.
         update_message: :class:`bool`
-            Whether to update the event buttons message when they're added or resubscribed.
+            Whether to update the event buttons message, and tell them in the thread, when they're added or resubscribed.
 
         Returns
         -------
@@ -2578,6 +2608,8 @@ class Event:
             return False
         participant = next((participant for participant in self.participants if participant.member.id == user.id), None)
         if participant is not None:
+            if resubscribe:
+                self.start_subscription_cooldown(user.id)
             if participant.subscribed or not resubscribe:
                 return False
             participant.subscribed = True
@@ -2595,10 +2627,13 @@ class Event:
             # Added while their member was looked up, e.g. by marking another date interested at the same time
             if self.is_participant(member):
                 return False
-            self.participants.append(Participant(member=member, answered=True))
+            participant = Participant(member=member, answered=True)
+            self.participants.append(participant)
+            self.start_subscription_cooldown(user.id)
             logger.info(f"[{self}] {member.name} joined by marking themselves interested")
         if update_message:
             await self.update_event_buttons_message()
+            await self.send_subscription_message(participant)
         return True
 
     async def add_interested_users(self) -> bool:
@@ -2674,9 +2709,11 @@ class Event:
             logger.info(f"[{self}] {participant.member.name} marked themselves interested again, so they stay subscribed")
             return False
         participant.subscribed = False
+        self.start_subscription_cooldown(user.id)
         logger.info(f"[{self}] {participant.member.name} unsubscribed by unmarking themselves as interested")
         if not await self.cancel_if_everyone_unsubscribed():
             await self.update_event_buttons_message()
+            await self.send_subscription_message(participant)
         return True
 
     def is_participant(self, user: User) -> bool:
@@ -5536,8 +5573,16 @@ class EventButtons(View):
         async def unsubscribe_button_callback(interaction: Interaction):
             if await respond_if_refused(self.event, interaction, self.unsubscribe_label, lambda: self.event.created):
                 return
-            await interaction.response.defer(ephemeral=True)
             participant = self.event.get_participant(interaction.user.id)
+            cooldown_end = self.event.get_subscription_cooldown_end(interaction.user.id)
+            if cooldown_end is not None:
+                logger.info(f"[{self.event}] {interaction.user.name} pressed {self.unsubscribe_label} during its cooldown")
+                status = "subscribed to" if participant.subscribed else "unsubscribed from"
+                await interaction.response.send_message(content=f"You're {status} {self.event}. "
+                                                                f"You can change that <t:{math.ceil(cooldown_end.timestamp())}:R>.",
+                                                        ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
             if participant.subscribed:
                 if self.event.in_voice_channel_during_event(participant):
                     logger.info(f"[{self.event}] {interaction.user.name} tried to unsubscribe while in the event's voice channel")
@@ -5545,11 +5590,13 @@ class EventButtons(View):
                                                             f"Leave it to unsubscribe from {self.event}.",
                                                     ephemeral=True)
                     return
+                self.event.start_subscription_cooldown(interaction.user.id)
                 logger.info(f'[{self.event}] {interaction.user.name} unsubscribed')
                 participant.subscribed = False
                 if await self.event.cancel_if_everyone_unsubscribed():
                     return
             else:
+                self.event.start_subscription_cooldown(interaction.user.id)
                 logger.info(f'[{self.event}] {interaction.user.name} resubscribed')
                 participant.subscribed = True
             await self.event.update_event_buttons_message()
