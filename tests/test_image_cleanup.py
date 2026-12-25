@@ -1,10 +1,12 @@
 import os
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from fakes import run
+from test_lifecycle import FakeInteraction
 
 
 @pytest.fixture
@@ -100,11 +102,118 @@ class TestCleanUpImages:
         assert event.image_url is not None
 
 
-def fake_download(env, monkeypatch, on_read=None):
-    """Makes image downloads return b"png", calling on_read() while the download is in progress."""
+class TestExpiringLinks:
+    """Discord's image links can expire before everyone has answered."""
+
+    URL = "https://example.invalid/image.png"
+
+    def schedule(self, env):
+        env.make_participant("b")
+        return run(env.sched.schedule(event_name="Game Night", guild=env.guild, text_channel=env.text_channel,
+                                      voice_channel=env.voice_channel, image_url=self.URL))
+
+    def test_image_is_downloaded_when_scheduled(self, env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        fake_download(env, monkeypatch)
+        event = self.schedule(env)
+        assert (tmp_path / event.image_path).read_bytes() == b"png"
+        # The link has expired by the time the event is created
+        fake_download(env, monkeypatch, status=404)
+        event.start_times = [env.sched.now() + timedelta(days=1)]
+        run(event.make_scheduled_events())
+        assert event.scheduled_events[0].edits == [{"image": b"png"}]
+        assert event.image_url == self.URL
+
+    def test_failed_download_is_retried_at_creation(self, env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        fake_download(env, monkeypatch, status=503)
+        event = self.schedule(env)
+        assert not event.has_image_saved
+        assert event.image_url == self.URL
+        fake_download(env, monkeypatch)
+        event.start_times = [env.sched.now() + timedelta(days=1)]
+        run(event.make_scheduled_events())
+        assert event.scheduled_events[0].edits == [{"image": b"png"}]
+
+    def test_name_taken_during_download(self, env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        other_event = env.make_event([env.make_participant("a")])
+
+        def take_name():
+            other_event.name = "Game Night"
+
+        fake_download(env, monkeypatch, take_name)
+        with pytest.raises(Exception, match="already have an event called Game Night"):
+            self.schedule(env)
+        assert env.sched.client.events == [other_event]
+        assert list(tmp_path.glob("*.png")) == []
+
+
+class TestScheduleAgainImage:
+    URL = "https://example.invalid/image.png"
+
+    @pytest.fixture
+    def event(self, env, tmp_path, monkeypatch):
+        """A cancelled event with Schedule Again buttons, whose image link has expired."""
+        monkeypatch.chdir(tmp_path)
+        event = env.make_event([env.make_participant("a")], image_url=self.URL)
+        (tmp_path / event.image_path).write_bytes(b"saved")
+        run(event.cancel(schedule_again=True))
+        fake_download(env, monkeypatch, status=404)
+        return event
+
+    def submit(self, env, event, start_time="", image_url=URL):
+        modal = env.sched.ScheduleAgainModal(event=event, after_buttons=event.after_buttons, title="Schedule Again")
+        for item, value in [(modal.event_name, "Again"), (modal.event_duration, "60"), (modal.event_image_url, image_url),
+                            (modal.event_start_time, start_time), (modal.event_description, "")]:
+            item._value = value
+        run(modal.on_submit(FakeInteraction(event.participants[0].member)))
+        (new_event,) = env.sched.client.events
+        return new_event
+
+    def test_image_is_kept_until_forgotten(self, event):
+        assert event.has_image_saved
+        run(event.after_buttons.remove())
+        assert not event.has_image_saved
+
+    @pytest.mark.parametrize("start", [False, True])
+    def test_saved_image_is_reused(self, env, event, tmp_path, start):
+        start_time = (env.sched.now() + timedelta(days=1)).isoformat() if start else ""
+        new_event = self.submit(env, event, start_time)
+        assert new_event.created == start
+        assert new_event.image_url == self.URL
+        assert new_event.get_image() == b"saved"
+        # The old event's copy is gone along with its buttons
+        assert [path.name for path in tmp_path.glob("*.png")] == [new_event.image_path]
+        if start:
+            assert new_event.scheduled_events[0].edits == [{"image": b"saved"}]
+
+    def test_changed_link_is_downloaded(self, env, event, monkeypatch):
+        fake_download(env, monkeypatch)
+        new_event = self.submit(env, event, image_url="https://example.invalid/new.png")
+        assert new_event.get_image() == b"png"
+
+    def test_removed_link_leaves_image_out(self, env, event):
+        new_event = self.submit(env, event, image_url="")
+        assert new_event.image_url is None
+        assert not new_event.has_image_saved
+
+    def test_downloads_image_that_cannot_be_copied(self, env, event, monkeypatch):
+        fake_download(env, monkeypatch)
+
+        def fail(source, target):
+            raise OSError("missing")
+
+        monkeypatch.setattr(env.sched.shutil, "copyfile", fail)
+        assert self.submit(env, event).get_image() == b"png"
+
+
+def fake_download(env, monkeypatch, on_read=None, status=200):
+    """Makes image downloads return b"png" with the status, calling on_read() while the download is in progress."""
 
     class FakeResponse:
-        status = 200
+        def __init__(self):
+            self.status = status
 
         async def read(self):
             if on_read is not None:

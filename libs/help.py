@@ -200,12 +200,14 @@ _topic("managing", "Managing Events",
          "Ends the event, and the bot stops tracking it."),
         ("Unsubscribe / Resubscribe",
          "Stops the bot from mentioning you about this event. Press it again to resubscribe."
+         "\nIt can't be used for 30 seconds after you press it or click Interested."
          "\nJoining the voice channel while the event is running resubscribes you, so you can't unsubscribe while you're in it."),
         ("Reschedule Event",
          "Starts collecting availability again with the same participants."),
         ("Interested",
          "Clicking Interested on the Discord event's card adds you as a participant, if you can see its text channel and voice channel, or resubscribes you."
-         "\nTaking it back unsubscribes you, unless you're still interested in another of its dates, or you're in its voice channel while it's running."),
+         "\nTaking it back unsubscribes you, unless you're still interested in another of its dates, or you're in its voice channel while it's running."
+         "\nThe bot says in the event's thread when this subscribes or unsubscribes you."),
         ("Cancel Event",
          "Cancels the event."),
         ("Events that never start",

@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective date:** October 31, 2026
+**Effective date:** December 24, 2026
 
 This policy explains what data the Event Scheduler Discord bot ("the bot") collects, why, and how you can have it removed. The bot is a personal project run by its developer ("I", "me").
 
@@ -47,7 +47,7 @@ The bot also sends data to Discord, such as messages and server events, as part 
 
 - **Events** are deleted when they end, are cancelled, or time out. An event with several occurrences is deleted after its last one. Events in a server are also deleted when the bot is removed from that server, and an event is deleted when its text channel is.
 - **Schedule Again buttons**, shown after an event ends or is cancelled, keep that event's details for up to 8 days, or until the button is used.
-- **Event images** are deleted with their event, or, while the bot is running, within about 20 minutes of nothing using them anymore.
+- **Event images** are deleted with their event, or with its Schedule Again buttons if it has them, or, while the bot is running, within about 20 minutes of nothing using them anymore.
 - **Your settings** are kept until you leave every server the bot shares with you. They are also deleted if the bot is removed from those servers.
 - **Server settings** are kept until the bot is removed from the server.
 - **Logs** are kept until I clear them.

@@ -49,7 +49,8 @@ class TestValidation:
         assert embed.fields == []
         assert embed.thumbnail.url is None
 
-    def test_reports_every_edited_option_in_order(self, env):
+    def test_reports_every_edited_option_in_order(self, env, image_dir, monkeypatch):
+        fake_download(monkeypatch, env)
         event = env.make_event([env.make_participant("a")])
         embed = run(env.sched.edit_event(event, name="New", location="Park", image_url="https://x/new.png",
                                          duration=60, multi_event=True, timeout_days=5))
@@ -173,12 +174,13 @@ def fake_download(monkeypatch, env, succeeds=True):
 
 
 class TestImage:
-    def test_sets_image_of_uncreated_event_without_downloading(self, env, image_dir, monkeypatch):
-        fake_download(monkeypatch, env, succeeds=False)
+    def test_downloads_image_of_uncreated_event(self, env, image_dir, monkeypatch):
+        # The link may expire before the event is created
+        fake_download(monkeypatch, env)
         event = env.make_event([env.make_participant("a")])
         embed = run(env.sched.edit_event(event, image_url="https://x/new.png"))
         assert event.image_url == "https://x/new.png"
-        assert not event.has_image_saved
+        assert (image_dir / event.image_path).read_bytes() == b"https://x/new.png"
         assert fields(embed) == [("Image", "None -> https://x/new.png")]
         assert embed.thumbnail.url == "https://x/new.png"
 
@@ -196,8 +198,10 @@ class TestImage:
     def test_failed_download_keeps_old_image(self, env, image_dir, monkeypatch):
         fake_download(monkeypatch, env, succeeds=False)
         event = make_created(env, image_url="https://x/old.png")
+        (image_dir / event.image_path).write_bytes(b"old")
         embed = run(env.sched.edit_event(event, image_url="https://x/broken.png"))
         assert event.image_url == "https://x/old.png"
+        assert (image_dir / event.image_path).read_bytes() == b"old"
         assert event.scheduled_events[0].edits == []
         assert fields(embed) == [("Image (Unchanged)", "The new image could not be downloaded")]
         assert embed.thumbnail.url == "https://x/old.png"
